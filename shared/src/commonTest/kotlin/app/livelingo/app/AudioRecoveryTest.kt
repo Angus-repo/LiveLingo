@@ -6,6 +6,8 @@ import app.livelingo.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.*
 import kotlinx.coroutines.test.*
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.*
 
 class AudioRecoveryTest {
@@ -106,6 +108,99 @@ class AudioRecoveryTest {
             onVoicePreview = { drafts += it.startMs })
         assertEquals(8, windows)
         assertEquals(8, drafts.size)
+    }
+
+    @Test fun liveGptMeetingCrossesSlowRolloversWithoutBurstRejectionsOrGrowingLag() = runTest {
+        val journal = AudioJournal(RecoveryStorage(), "live", connection, StandardTestDispatcher(testScheduler))
+        val capture = Channel<ByteArray>(Channel.UNLIMITED)
+        val captureStarted = CompletableDeferred<Unit>()
+        val frames = 3_850 // 6 minutes 25 seconds, crossing the reported four-minute failure point.
+        launch {
+            captureStarted.await()
+            repeat(frames) { index ->
+                delay(100)
+                val pcm = ByteArray(4800)
+                pcm[0] = index.toByte()
+                pcm[1] = (index ushr 8).toByte()
+                capture.send(pcm)
+            }
+            capture.close()
+        }
+        var packetCount = 0
+        var windowCount = 0
+        val checkpointSizes = mutableListOf<Long>()
+        val visibleCaptions = mutableSetOf<Long>()
+        val transport = KtorFoundryTransport(FoundrySocketFactory { _, _ ->
+            val window = ++windowCount
+            if (window > 1) delay(if (window == 3) 4_400 else 2_000)
+            object : FoundrySocket {
+                var previousAppend = -1L
+                val replies = Channel<String>(Channel.UNLIMITED)
+                override suspend fun send(payload: String) {
+                    when {
+                        "session.start" in payload -> replies.send("""{"type":"session.started","session":{"id":"live"}}""")
+                        "session.close" in payload -> {
+                            // More than five seconds of new PCM accumulates during the first drain.
+                            delay(if (window == 1) 5_300 else 1_100)
+                            replies.send("""{"type":"session.closed","reason":"close_requested"}""")
+                        }
+                        else -> {
+                            if (packetCount == 1350) delay(800) // Temporary socket backpressure.
+                            val now = testScheduler.currentTime
+                            if (previousAppend >= 0 && now - previousAppend < 90) {
+                                replies.send("""{"type":"error","error":{"type":"invalid_request_error","param":"audio"}}""")
+                                return
+                            }
+                            previousAppend = now
+                            val data = WireJson.parseToJsonElement(payload).jsonObject.getValue("audio").jsonPrimitive.content
+                            val pcm = kotlin.io.encoding.Base64.decode(data)
+                            assertEquals(packetCount, (pcm[0].toInt() and 255) + ((pcm[1].toInt() and 255) shl 8))
+                            if (packetCount++ % 1200 == 0) {
+                                replies.send("""{"type":"session.output_transcript.delta","delta":"字幕","start_ms":0,"end_ms":100}""")
+                            }
+                        }
+                    }
+                }
+                override suspend fun receive() = replies.receive()
+                override suspend fun close() = Unit
+                override fun cancel() { replies.cancel() }
+            }
+        }, sendClock = testScheduler.timeSource)
+        RecoveringTranslationSession(journal, transport).run("test", settings, capture,
+            onReady = { captureStarted.complete(Unit) }, onSnapshot = { segment, _, events, checkpoint, publish ->
+                if (checkpoint != null) checkpointSizes += checkpoint.end - segment
+                else if (publish && events.isNotEmpty()) visibleCaptions += segment
+            }, onNotice = {}, onRetry = { _, _ -> fail("Provider rejected a burst of audio") },
+            onUsage = {}, allowRetry = { true }, attemptId = { "window-$windowCount" }, stopCapture = { capture.close() })
+        assertEquals(4, windowCount)
+        assertEquals(listOf(1200L, 1200L, 1200L, 250L), checkpointSizes)
+        assertEquals(setOf(0L, 1200L, 2400L, 3600L), visibleCaptions)
+        assertEquals(frames, packetCount)
+        assertTrue(testScheduler.currentTime <= frames * 100L + 8_000, "Rollover lag accumulated")
+        assertEquals(0L, journal.state.pendingChunks)
+    }
+
+    @Test fun rejectedWindowWithoutEarlierCaptionsPublishesDuringItsRetry() = runTest {
+        val journal = AudioJournal(RecoveryStorage(), "empty-retry", connection, StandardTestDispatcher(testScheduler))
+        val capture = Channel<ByteArray>(1).also { it.trySend(ByteArray(4800)); it.close() }
+        var attempts = 0
+        var preview = false
+        var partial = false
+        val transport = ScriptTransport { audio, ready, transcript, _ ->
+            ready()
+            for (chunk in audio) Unit
+            if (++attempts == 1) throw TranslationFailure("rejected", FoundryDiagnostic(FoundryStages.STOP,
+                "PROVIDER_ERROR", 101, providerType = "invalid_request_error", providerParam = "audio"))
+            val line = TranscriptDelta(TranscriptChannel.OUTPUT, "繼續翻譯", 0, 100)
+            transcript(line.copy(voiceSlot = 0, previewOnly = true))
+            transcript(line)
+            assertTrue(preview && partial, "Subtitle should be visible before the checkpoint")
+        }
+        RecoveringTranslationSession(journal, transport).run("test", settings, capture,
+            {}, { _, _, _, checkpoint, publish -> if (checkpoint == null) partial = publish }, {}, { _, _ -> }, {},
+            { true }, { "retry" }, {}, onVoicePreview = { preview = true })
+        assertEquals(2, attempts)
+        assertEquals(0L, journal.state.pendingChunks)
     }
 
     @Test fun overlappingSourceAndTranslationAfterRolloverPublishDurablePrefixesInOrder() = runTest {

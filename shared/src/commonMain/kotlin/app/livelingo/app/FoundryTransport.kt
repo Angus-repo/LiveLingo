@@ -11,6 +11,8 @@ import io.ktor.websocket.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.Channel
+import kotlin.time.Duration.Companion.microseconds
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.serialization.json.*
 
@@ -125,6 +127,7 @@ class KtorFoundryTransport internal constructor(
     // Silence is valid. Native heartbeats detect broken sockets; window draining has its own deadline.
     private val inactivityTimeoutMillis: Long = 0,
     private val drainTimeoutMillis: Long = 15_000,
+    private val sendClock: TimeSource = TimeSource.Monotonic,
 ) : TranslationTransport {
     constructor(client: HttpClient) : this(KtorFoundrySocketFactory(client))
     private var usageListener: suspend (UsageSample) -> Unit = {}
@@ -252,8 +255,15 @@ class KtorFoundryTransport internal constructor(
             onReady()
             val stopRequested = CompletableDeferred<Unit>()
             sender = launch {
+                var nextAppend: TimeMark? = null
                 for (bytes in audio) {
+                    // Space appends at the socket, including buffered PCM on a healthy rollover.
+                    // Anchor each interval to the actual send. A stall must not build up burst credit.
+                    nextAppend?.let { delay(-it.elapsedNow()) }
                     active.sendBounded(foundryAudioPayload(bytes), stage)
+                    // 24 kHz mono PCM16. Send 100 ms of queued audio every 95 ms to
+                    // gradually absorb handshake time while keeping live microphone latency low.
+                    nextAppend = sendClock.markNow() + (bytes.size * 95_000L / 4_800).microseconds
                     sentAudioBytes += bytes.size
                     val elapsed = usageClock!!.elapsedNow().inWholeMilliseconds / 1000.0
                     if (elapsed - lastCheckpoint >= 5.0) { lastCheckpoint = elapsed; checkpoint() }

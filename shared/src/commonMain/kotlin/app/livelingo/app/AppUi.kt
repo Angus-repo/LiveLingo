@@ -420,7 +420,8 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
             Surface(Modifier.fillMaxSize(), color = Color.White) {
                 TranscriptPanel("譯文", state.current?.settings?.targetLanguage?.label ?: target.label, state.current, TranscriptChannel.OUTPUT,
                     Purple, displayText = outputText, size = translationSize, onSize = { translationSize = it },
-                    onExpand = { fullTranslation = false }, fullScreen = true, sessionAction = {
+                    onExpand = { fullTranslation = false }, fullScreen = true,
+                    status = state.recoveryStatus.takeIf { state.active }, sessionAction = {
                         IconButton(onClick = onSessionAction, enabled = actionEnabled,
                             modifier = Modifier.semantics { contentDescription = actionLabel }) {
                             if (state.phase == ConnectionPhase.STOPPING) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -447,7 +448,7 @@ private val captionFontSizes = listOf(15, 18, 22, 28, 36, 48)
 private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
 
 @Composable private fun TranscriptPanel(title: String, language: String, record: TranscriptRecord?, channel: TranscriptChannel,
-    color: Color, displayText: String? = null, size: Int = 1, onSize: (Int) -> Unit = {}, onExpand: () -> Unit = {}, fullScreen: Boolean = false, sessionAction: (@Composable () -> Unit)? = null) {
+    color: Color, displayText: String? = null, size: Int = 1, onSize: (Int) -> Unit = {}, onExpand: () -> Unit = {}, fullScreen: Boolean = false, status: String? = null, sessionAction: (@Composable () -> Unit)? = null) {
     val text = displayText ?: remember(record?.fragments, record?.paragraphLayouts, record?.settings, channel) { liveCaptionText(record, channel) }
     val scroll = rememberScrollState()
     LaunchedEffect(record?.id, text, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
@@ -468,6 +469,7 @@ private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
                 TextButton(onClick = onExpand) { Text(if (fullScreen) "退出全螢幕" else "全螢幕") }
             }
         }
+        status?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Ink) }
         if (text.isEmpty()) {
             Text(if (channel == TranscriptChannel.OUTPUT) "開始說話後，翻譯會出現在這裡。" else "原始語音的辨識文字會保留在這裡。",
                 color = Color(0xFF8C9A92), modifier = Modifier.padding(vertical = 18.dp))

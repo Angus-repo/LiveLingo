@@ -212,6 +212,7 @@ internal class RecoveringTranslationSession(
         // Only an explicit recovery run revisits previously deferred ranges.
         val previousCursor = if (recoverDeferred) journal.state.committed else 0L
         var deferredFloor = 0L
+        var publishedSegment: Long? = null
         var audioRetryEnd: Long? = null
         var retriedRejection = false
         var omitRecentContext = false
@@ -226,16 +227,19 @@ internal class RecoveringTranslationSession(
                 initial = false
                 val start = deferred?.start ?: state.committed
                 val offset = deferred?.startBytes ?: state.committedBytes
-                // Drain an existing backlog promptly, rather than waiting for another full live window.
-                val replayEnd = audioRetryEnd ?: deferred?.end ?: if (replaying && state.next > start) state.next else Long.MAX_VALUE
-                val limit = if (replaying || deferred != null) minOf(windowBytes, 30L * 48_000) else windowBytes
+                val newLiveAudio = !recoverDeferred && deferred == null && start >= savedAudioEnd
+                // GPT-Live paces its own socket. Keep feeding it newly captured audio after a
+                // healthy checkpoint instead of repeatedly closing at the backlog's old end.
+                val boundedReplay = replaying && !(newLiveAudio && retries == 0 &&
+                    state.connection.speechModel == SpeechModel.GPT_LIVE)
+                val replayEnd = audioRetryEnd ?: deferred?.end ?: if (boundedReplay && state.next > start) state.next else Long.MAX_VALUE
+                val limit = if (boundedReplay || deferred != null) minOf(windowBytes, 30L * 48_000) else windowBytes
                 val queue = Channel<ByteArray>(1)
                 var events: List<TranscriptDelta> = emptyList()
                 val publishLock = Mutex()
-                // A healthy socket rollover may have queued several seconds of new audio.
-                // Its first captions are safe to show, even while the feeder catches up.
-                val publishLive = deferred == null && (!replaying ||
-                    (!recoverDeferred && retries == 0 && audioRetryEnd == null && start >= savedAudioEnd))
+                // When a socket rejected audio before its first caption, the retry can stream
+                // directly into an empty segment. Protect existing captions until replacement.
+                val publishLive = deferred == null && (!replaying || (newLiveAudio && publishedSegment != start))
                 val currentAttempt = attempt++
                 onAttempt(currentAttempt, start)
                 val usagePrefix = attemptId()
@@ -290,6 +294,7 @@ internal class RecoveringTranslationSession(
                                                 events = events + event.copy(startMs = event.startMs + offset / 48, endMs = event.endMs + offset / 48)
                                                 journal.saveDraft(events)
                                                 onSnapshot(start, currentAttempt, events, null, publishLive)
+                                                if (publishLive) publishedSegment = start
                                             }
                                         }
                                     }

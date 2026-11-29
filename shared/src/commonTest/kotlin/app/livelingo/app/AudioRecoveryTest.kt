@@ -128,22 +128,24 @@ class AudioRecoveryTest {
         }
         var packetCount = 0
         var windowCount = 0
-        var previousAppend = -1L
         val checkpointSizes = mutableListOf<Long>()
         val visibleCaptions = mutableSetOf<Long>()
         val transport = KtorFoundryTransport(FoundrySocketFactory { _, _ ->
-            delay(if (windowCount++ == 0) 0 else 4_400)
-            previousAppend = -1
+            val window = ++windowCount
+            if (window > 1) delay(if (window == 3) 4_400 else 2_000)
             object : FoundrySocket {
+                var previousAppend = -1L
                 val replies = Channel<String>(Channel.UNLIMITED)
                 override suspend fun send(payload: String) {
                     when {
                         "session.start" in payload -> replies.send("""{"type":"session.started","session":{"id":"live"}}""")
                         "session.close" in payload -> {
-                            delay(1_100)
+                            // More than five seconds of new PCM accumulates during the first drain.
+                            delay(if (window == 1) 5_300 else 1_100)
                             replies.send("""{"type":"session.closed","reason":"close_requested"}""")
                         }
                         else -> {
+                            if (packetCount == 1350) delay(800) // Temporary socket backpressure.
                             val now = testScheduler.currentTime
                             if (previousAppend >= 0 && now - previousAppend < 90) {
                                 replies.send("""{"type":"error","error":{"type":"invalid_request_error","param":"audio"}}""")

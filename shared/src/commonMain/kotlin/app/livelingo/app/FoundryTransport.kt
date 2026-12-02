@@ -221,7 +221,7 @@ class KtorFoundryTransport internal constructor(
                 providerType = fields.providerType, providerParam = fields.providerParam,
                 startupErrorSummary = if (stage == FoundryStages.START && failure.isProviderError)
                     startupErrorSummary(payload, key, buildList {
-                        if (connection.provider != ModelProvider.OPENAI || connection.deployment.trim() != "gpt-live-1") add(connection.deployment.trim())
+                        if (connection.provider != ModelProvider.OPENAI || openAiSpeechPreset(connection.deployment.trim())?.kind != SpeechModel.GPT_LIVE) add(connection.deployment.trim())
                         add(connection.endpoint)
                         if (!minimalProbe) {
                             add(translationInstructions(settings))

@@ -43,7 +43,7 @@ internal fun AppPreferences.rememberModelChoices(next: FoundryConnection): List<
 
 internal fun modelSelections(preferences: AppPreferences, connection: FoundryConnection, role: ModelRole): List<ModelSelection> {
     val defaults = when (role) {
-        ModelRole.SPEECH -> SpeechModel.entries.filter { it.supportedBy(connection.provider) }.map { ModelSelection(it.name, it.modelId) }
+        ModelRole.SPEECH -> speechModelPresets.filter { it.supportedBy(connection.provider) }.map { ModelSelection(it.kind.name, it.modelId) }
         ModelRole.TEXT -> TextModel.entries.filter { it != TextModel.CUSTOM }.map { ModelSelection(it.name, it.modelId) }
         ModelRole.SOURCE_TRANSCRIPT -> listOf(ModelSelection("", ""), ModelSelection("", "gpt-realtime-whisper"))
     }
@@ -62,7 +62,7 @@ internal fun ModelSelection.validationError(role: ModelRole, provider: ModelProv
         ModelRole.SPEECH -> {
             val selected = SpeechModel.entries.find { it.name == kind && it.supportedBy(provider) }
                 ?: return "請選擇此服務支援的語音模型。"
-            val named = SpeechModel.entries.find { modelId == it.modelId || modelId.startsWith(it.modelId + "-") }
+            val named = speechModelPresets.find { modelId == it.modelId || modelId.startsWith(it.modelId + "-") }?.kind
             if (provider == ModelProvider.OPENAI && named != null && named != selected) return "模型 ID 與所選語音模型類型不符。"
         }
         ModelRole.TEXT -> {
@@ -78,6 +78,9 @@ internal fun ModelSelection.validationError(role: ModelRole, provider: ModelProv
 
 internal fun ModelSelection.menuLabel(role: ModelRole, provider: ModelProvider): String {
     if (modelId.isBlank() && role != ModelRole.SOURCE_TRANSCRIPT) return "請選擇模型"
+    if (role == ModelRole.SPEECH && provider == ModelProvider.OPENAI) {
+        openAiSpeechPreset(modelId)?.takeIf { it.kind.name == kind }?.let { return it.label }
+    }
     val (name, defaultId) = when (role) {
         ModelRole.SPEECH -> SpeechModel.entries.find { it.name == kind }?.let { it.label to it.modelId } ?: ("自訂語音模型" to "")
         ModelRole.TEXT -> TextModel.entries.find { it.name == kind }?.let { it.label to it.modelId } ?: ("自訂文字模型" to "")

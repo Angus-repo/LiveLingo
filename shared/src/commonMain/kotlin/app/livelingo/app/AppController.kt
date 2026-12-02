@@ -201,7 +201,7 @@ class AppController(
             sourceTranscriptionModel = sourceTranscript?.trim() ?: saved.sourceTranscriptionModel)
         connection.validationError()?.let { inform(it); return null }
         if (connection.provider == ModelProvider.OPENAI) {
-            val namedSpeech = SpeechModel.entries.firstOrNull { connection.deployment == it.modelId }
+            val namedSpeech = speechModelPresets.firstOrNull { connection.deployment == it.modelId }?.kind
             if (namedSpeech != null && namedSpeech != connection.speechModel) { inform("語音模型 ID 與選擇的模型類型不符，請重新選擇。"); return null }
             val namedText = TextModel.infer(connection.textDeployment)
             if (namedText != TextModel.CUSTOM && connection.textModelKind != TextModel.CUSTOM && namedText != connection.textModelKind) {
@@ -984,10 +984,9 @@ private fun connectionReport(connection: FoundryConnection, diagnostic: FoundryD
         }
         val basePath = if (connection.speechModel == SpeechModel.MAI_TRANSCRIBE) "/mai/v1" else if (connection.provider == ModelProvider.OPENAI) "/v1" else "/openai/v1"
         appendLine("資源：wss://${if (connection.provider == ModelProvider.OPENAI) "api.openai.com" else endpointFamily}$basePath$safePath")
-        appendLine("語音模型類型：${connection.speechModel.label}")
-        val knownModel = connection.deployment.trim().takeIf { model ->
-            connection.provider == ModelProvider.OPENAI && SpeechModel.entries.any { it.supportedBy(ModelProvider.OPENAI) && it.modelId == model }
-        }
+        val preset = if (connection.provider == ModelProvider.OPENAI) openAiSpeechPreset(connection.deployment.trim()) else null
+        appendLine("語音模型類型：${preset?.label ?: connection.speechModel.label}")
+        val knownModel = preset?.modelId
         appendLine("${if (connection.provider == ModelProvider.OPENAI) "模型" else "部署"}名稱：${knownModel?.let { safeDiagnosticField(it, secret) } ?: "已遮蔽（${connection.deployment.length} 個字元）"}")
         diagnostic.providerCode?.let { appendLine("服務錯誤碼：${safeDiagnosticField(it, secret)}") }
         diagnostic.providerType?.let { appendLine("服務錯誤類型：${safeDiagnosticField(it, secret)}") }

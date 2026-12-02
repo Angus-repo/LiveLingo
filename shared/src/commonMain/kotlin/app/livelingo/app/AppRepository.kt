@@ -53,7 +53,7 @@ class AppRepository(private val storage: LocalStorage) {
         return old.copy(foundryTextModel = foundryText, openaiTextModel = openaiText,
             foundryTextKind = TextModel.infer(foundryText), openaiTextKind = TextModel.infer(openaiText),
             foundrySpeechKind = SpeechModel.entries.firstOrNull { it.modelId == old.deployment } ?: SpeechModel.GPT_LIVE,
-            openaiSpeechKind = SpeechModel.entries.firstOrNull { it.supportedBy(ModelProvider.OPENAI) && it.modelId == old.openaiModel } ?: SpeechModel.GPT_LIVE)
+            openaiSpeechKind = openAiSpeechPreset(old.openaiModel)?.kind ?: SpeechModel.GPT_LIVE)
     }
     fun savePreferences(value: AppPreferences) = storage.write("preferences", WireJson.encodeToString(value))
     fun knowledge(): List<BackgroundKnowledge> = decode("knowledge", defaults)

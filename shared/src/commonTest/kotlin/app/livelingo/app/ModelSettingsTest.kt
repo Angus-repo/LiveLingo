@@ -50,6 +50,35 @@ class ModelSettingsTest {
         assertNull(ModelSelection(SpeechModel.GPT_LIVE.name, "company-live").validationError(ModelRole.SPEECH, ModelProvider.FOUNDRY))
     }
 
+    @Test fun openAiLive11PresetRestoresTheModelAndUsesItForTranslationAndProbes() {
+        val repository = AppRepository(SettingsMemory())
+        val previous = AppPreferences(provider = ModelProvider.OPENAI)
+        val original = previous.connection()
+        val options = modelSelections(previous, original, ModelRole.SPEECH)
+        assertEquals("gpt-live-1", original.deployment)
+        assertTrue(options.any { it.modelId == original.deployment })
+        val live11 = options.single { it.modelId == "gpt-live-1.1" }
+        assertEquals("GPT-Live 1.1", live11.menuLabel(ModelRole.SPEECH, ModelProvider.OPENAI))
+        assertNull(live11.validationError(ModelRole.SPEECH, ModelProvider.OPENAI))
+        assertNotNull(live11.copy(kind = SpeechModel.REALTIME_TRANSLATE.name).validationError(ModelRole.SPEECH, ModelProvider.OPENAI))
+        val foundry = previous.copy(provider = ModelProvider.FOUNDRY)
+        assertFalse(modelSelections(foundry, foundry.connection(), ModelRole.SPEECH).any { it == live11 })
+
+        repository.saveApiKey(original.credentialEndpoint(), "existing-key")
+        repository.savePreferences(previous.copy(openaiModel = live11.modelId, openaiSpeechKind = SpeechModel.valueOf(live11.kind)))
+        val restored = repository.preferences().connection()
+        assertEquals(SpeechModel.GPT_LIVE, restored.speechModel)
+        assertEquals("existing-key", repository.apiKey(restored.credentialEndpoint()))
+        assertEquals("wss://api.openai.com/v1/live/sessions", restored.webSocketUrl())
+        for (payload in listOf(foundryProbePayload(restored), foundryStartPayload(restored, SessionSettings()))) {
+            val start = WireJson.parseToJsonElement(payload).jsonObject
+            assertEquals("session.start", start.eventString("type"))
+            assertEquals("gpt-live-1.1", start.getValue("session").jsonObject.eventString("model"))
+        }
+        assertEquals(0.05, restored.defaultCostRates().voicePerMinute)
+        assertNotEquals(original.costRateKey(), restored.costRateKey())
+    }
+
     @Test fun bothProvidersDefaultToLuna() {
         val p = AppPreferences()
         assertEquals("gpt-6-luna", p.foundryTextModel); assertEquals("gpt-6-luna", p.openaiTextModel)

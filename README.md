@@ -2,6 +2,8 @@
 
 LiveLingo 使用 Kotlin Multiplatform 與 Compose Multiplatform，在 Android 和 iOS 上提供即時字幕翻譯。可連線至 Microsoft Foundry 或 OpenAI。
 
+0.1.28 可在「設定 → OpenAI → 即時語音模型」選擇 GPT-Live 1.1，按「儲存連線設定」後生效。模型 ID 為 `gpt-live-1.1`，沿用現有的語音翻譯與補譯流程。OpenAI 的 WebSocket 會話費率為每分鐘 US$0.05，按秒計費（2026-12-02 查核）。[OpenAI 模型與費率](https://developers.openai.com/api/docs/models/gpt-live-1.1)
+
 0.1.21 會將連續兩次未完整翻譯的句子保留待補譯，同一場會議繼續收音與翻譯。停止後可從即時翻譯頁或逐字稿補譯這些句子。完成的譯文依原時間顯示。
 
 0.1.20 的即時字幕、逐字稿和字幕匯出只在譯文軌顯示翻譯結果。遇到明顯未翻譯的外語句子，App 使用選定的文字模型補譯，另計文字用量。錄音持續保存，已連線的會議遇到未指明原因的工作階段拒絕時，會在同一份逐字稿嘗試恢復一次。

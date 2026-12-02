@@ -1,5 +1,7 @@
 package app.livelingo.app
 
+import app.livelingo.core.SpeechModel
+import app.livelingo.core.openAiSpeechPreset
 import app.livelingo.core.WireJson
 import app.livelingo.core.isContentFilterCode
 import app.livelingo.core.foundryProviderError
@@ -117,9 +119,10 @@ internal fun startupErrorSummary(body: String, secret: String, sensitiveValues: 
         .replace(Regex("(?i)\\b(?:sk-|org-|proj-)[A-Za-z0-9_-]+"), "[識別資料已遮蔽]")
         .replace(Regex("(?i)\\b(?:bearer|api[-_ ]?key|authorization)\\s*[:=]?\\s+[A-Za-z0-9_./+=-]+"), "[授權資料已遮蔽]")
     // Keep known schema/model values (needed to fix invalid requests), hide arbitrary quoted values.
-    val allowed = knownProviderParams + setOf("gpt-live-1", "audio/pcm", "marin", "client", "session.start", "24000", "16000")
+    val allowed = knownProviderParams + setOf("audio/pcm", "marin", "client", "session.start", "24000", "16000")
     text = text.replace(Regex("\"[^\"]*\"|'[^']*'|`[^`]*`")) { match ->
-        if (match.value.drop(1).dropLast(1) in allowed) match.value else "[引述內容已遮蔽]"
+        val value = match.value.drop(1).dropLast(1)
+        if (value in allowed || openAiSpeechPreset(value)?.kind == SpeechModel.GPT_LIVE) match.value else "[引述內容已遮蔽]"
     }.replace(Regex("[A-Za-z0-9_./+=-]{48,}"), "[長識別碼已遮蔽]")
     return text.map { if (it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069') ' ' else it }
         .joinToString("").replace(Regex("\\s+"), " ").trim().take(600)

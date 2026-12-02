@@ -10,6 +10,58 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlin.test.*
 
 class TargetLanguageOutputTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun chineseToJapaneseUsesNativeDeltasAsTheyArriveWithoutASecondRequest() = runTest {
+        for (source in listOf(Language.AUTO, Language.ZH_TW)) {
+            val events = mutableListOf<TranscriptDelta>()
+            completeVoiceCaptions(Language.JAPANESE, { error("unexpected text translation: $it") }, { events += it }, source) { accept, _ ->
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "一枚勋章", 0, 600))
+                accept(TranscriptDelta(TranscriptChannel.OUTPUT, "一つの", 6000, 6300))
+                runCurrent()
+                assertEquals(listOf("一つの"), output(events))
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "他使用 API。", 600, 1200))
+                advanceTimeBy(700)
+                accept(TranscriptDelta(TranscriptChannel.OUTPUT, "勲章です。", 6300, 6900))
+                advanceTimeBy(2500)
+                assertEquals("一つの勲章です。", output(events).joinToString(""))
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun missingJapaneseResumesInSourceOrderDuringSpeechAndIgnoresLateNativeDuplicates() = runTest {
+        val events = mutableListOf<TranscriptDelta>()
+        val requests = mutableListOf<String>()
+        val answers = mapOf("一枚勋章。" to "一つの勲章。", "他到了美国。" to "彼はアメリカに着きました。")
+        completeVoiceCaptions(Language.JAPANESE, { requests += it; answers.getValue(it) }, { events += it }) { accept, _ ->
+            accept(TranscriptDelta(TranscriptChannel.INPUT, "一枚勋章。", 0, 600))
+            accept(TranscriptDelta(TranscriptChannel.OUTPUT, "一つの勲章。", 5000, 5500))
+            runCurrent()
+            accept(TranscriptDelta(TranscriptChannel.INPUT, "他到了美国。", 700, 1500))
+            advanceTimeBy(2001); runCurrent()
+            assertEquals(answers.values.toList(), output(events))
+            accept(TranscriptDelta(TranscriptChannel.OUTPUT, "彼はアメリカに着きました。", 5600, 6400))
+        }
+        assertEquals(answers.values.toList(), output(events))
+        assertEquals(answers.keys, requests.toSet())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun japaneseFallbackStreamsFirstSilentNativeTurnAndNeverReplaysFilteredText() = runTest {
+        for (filter in listOf(false, true)) {
+            val events = mutableListOf<TranscriptDelta>()
+            completeVoiceCaptions(Language.JAPANESE, { error(it) }, { events += it }, stream = { _, preview ->
+                preview("次の"); "次の話です。"
+            }) { accept, filtered ->
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "下一句话。", 0, 600))
+                if (filter) filtered()
+                advanceTimeBy(2001); runCurrent()
+                assertEquals(!filter, events.any { it.previewOnly && it.text == "次の" })
+                assertEquals(if (filter) emptyList() else listOf("次の話です。"), output(events))
+            }
+        }
+    }
+
     @Test fun clausesAreCheckedIndependentlyOfNearbyTargetText() {
         for (target in listOf(Language.ZH_TW, Language.JAPANESE, Language.KOREAN))
             assertTrue(needsTargetTranslation("API. Can we call it?", target))

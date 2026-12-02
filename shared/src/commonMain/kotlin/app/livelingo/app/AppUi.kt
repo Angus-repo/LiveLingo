@@ -228,7 +228,12 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
     }
     val current = state.current
     val liveSource = current?.settings?.sourceLanguage ?: source
-    val sourceLabel = remember(liveSource, current?.fragments, current?.paragraphLayouts) { liveSourceLanguageLabel(liveSource, current) }
+    val inputs = remember(current?.fragments) { current?.fragments.orEmpty().filter { it.channel == TranscriptChannel.INPUT } }
+    val inputLayout = current?.paragraphLayouts?.find { it.channel == TranscriptChannel.INPUT }
+    val inputText = remember(current?.id, current?.settings, inputs, inputLayout) {
+        liveCaptionText(current?.copy(fragments = inputs), TranscriptChannel.INPUT)
+    }
+    val sourceLabel = remember(liveSource, inputText) { liveSourceLanguageLabel(liveSource, inputText) }
     val outputs = remember(current?.fragments) { current?.fragments.orEmpty().filter { it.channel == TranscriptChannel.OUTPUT } }
     val outputRecord = remember(current?.id, current?.settings, current?.paragraphLayouts, outputs) { current?.copy(fragments = outputs) }
     val committedText = remember(outputRecord) { liveCaptionText(outputRecord, TranscriptChannel.OUTPUT) }
@@ -378,7 +383,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                     TranscriptPanel("譯文", state.current.settings.targetLanguage.label, state.current, TranscriptChannel.OUTPUT,
                         Purple, displayText = outputText, size = translationSize, onSize = { translationSize = it }, onExpand = { fullTranslation = true })
                 }
-                item { TranscriptPanel("原文", sourceLabel, state.current, TranscriptChannel.INPUT, Mint) }
+                item { TranscriptPanel("原文", sourceLabel, state.current, TranscriptChannel.INPUT, Mint, displayText = inputText) }
                 state.paragraphStatus?.let { status -> item { Text(status, style = MaterialTheme.typography.bodySmall, color = Color(0xFF657971)) } }
                 if (state.active) item {
                     SectionCard {

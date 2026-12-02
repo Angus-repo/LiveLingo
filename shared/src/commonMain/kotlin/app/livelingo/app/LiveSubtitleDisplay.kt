@@ -70,8 +70,8 @@ internal fun captionSourceText(record: TranscriptRecord?, channel: TranscriptCha
 /** GPT-Live does not return a reliable source-language identifier in transcript events.
  * Display a best-effort SCRIPT/TEXT inference, never claim this is audio/locale detection.
  */
-internal fun inferredSourceLanguage(record: TranscriptRecord?): String? {
-    val recent = liveCaptionText(record, TranscriptChannel.INPUT).takeLast(4_000)
+internal fun inferredSourceLanguage(inputText: String): String? {
+    val recent = inputText.takeLast(4_000)
     if (recent.isBlank()) return null
     var hangul = 0
     var kana = 0
@@ -108,6 +108,6 @@ internal fun inferredSourceLanguage(record: TranscriptRecord?): String? {
     return null
 }
 
-internal fun liveSourceLanguageLabel(source: app.livelingo.core.Language, record: TranscriptRecord?): String =
+internal fun liveSourceLanguageLabel(source: Language, inputText: String): String =
     if (source != app.livelingo.core.Language.AUTO) source.label
-    else "自動偵測（${inferredSourceLanguage(record) ?: "辨識中"}）"
+    else "自動偵測（${inferredSourceLanguage(inputText) ?: "辨識中"}）"

@@ -2,6 +2,9 @@ package app.livelingo.app
 
 import app.livelingo.core.*
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelAndJoin
@@ -182,27 +185,67 @@ internal suspend fun completeVoiceCaptions(
             }
         }
     }
+    // Han characters alone cannot distinguish Chinese from Japanese. Give the voice
+    // service the first opportunity to translate them, even when a sentence includes a name in Latin.
+    val japaneseTarget = target == Language.JAPANESE && sourceLanguage != Language.JAPANESE
+    val routing = Mutex()
+    var nativeDeadline: Job? = null
+    var sourceCountAtNativeOutput = 0
+    suspend fun supplyMissingJapanese() {
+        // Native timestamps use a different clock. Reconcile the earlier prefix via the
+        // existing ordered replacement path and stream any newer source through the live worker.
+        val covered = if (nativePrefix.isEmpty()) 0 else sourceCountAtNativeOutput
+        val tail = backlog.drop(covered)
+        backlog.subList(covered, backlog.size).clear()
+        switchToSource()
+        for (event in tail) sources.send(event)
+    }
     collect({ delta ->
-        if (delta.channel == TranscriptChannel.INPUT) {
-            emit(delta)
-            if (!blocked) {
-                if (!sourceLed) {
-                    delta.text.mapNotNullTo(scripts) { it.speechScript() }
-                    if (scripts.size > 1 || scripts.any { it.usedBy(target) }) switchToSource()
+        if (delta.channel == TranscriptChannel.INPUT) emit(delta)
+        routing.withLock {
+            if (delta.channel == TranscriptChannel.INPUT) {
+                if (!blocked) {
+                    if (!sourceLed) {
+                        delta.text.mapNotNullTo(scripts) { it.speechScript() }
+                        val ambiguousHan = japaneseTarget && SpeechScript.HAN in scripts &&
+                            SpeechScript.KANA !in scripts && SpeechScript.HANGUL !in scripts
+                        if (ambiguousHan) {
+                            if (nativeDeadline == null) nativeDeadline = launch {
+                                delay(2_000)
+                                routing.withLock { if (!blocked && !sourceLed) supplyMissingJapanese() }
+                            }
+                        } else if (scripts.size > 1 || scripts.any { it.usedBy(target) }) {
+                            nativeDeadline?.cancel()
+                            switchToSource()
+                        }
+                    }
+                    if (sourceLed) sources.send(delta) else backlog += delta
                 }
-                if (sourceLed) sources.send(delta) else backlog += delta
+            } else if (!sourceLed || blocked) {
+                if (delta.text.isNotBlank()) sawNative = true
+                if (japaneseTarget && delta.text.any { it.kana() || it.han() } &&
+                    !needsTargetTranslation(delta.text, target)) {
+                    nativeDeadline?.cancel()
+                    nativeDeadline = null
+                    sourceCountAtNativeOutput = backlog.size
+                }
+                native.send(delta.copy(voiceOrigin = if (blocked) VoiceOrigin.STANDARD else VoiceOrigin.NATIVE_PREVIEW))
             }
-        } else if (!sourceLed || blocked) {
-            if (delta.text.isNotBlank()) sawNative = true
-            native.send(delta.copy(voiceOrigin = if (blocked) VoiceOrigin.STANDARD else VoiceOrigin.NATIVE_PREVIEW))
         }
     }, {
-        blocked = true
-        backlog.clear()
-        sourceJob.cancelAndJoin()
-        prefixJob?.cancelAndJoin()
+        routing.withLock {
+            blocked = true
+            nativeDeadline?.cancel()
+            backlog.clear()
+            sourceJob.cancelAndJoin()
+            prefixJob?.cancelAndJoin()
+        }
     })
-    if (!blocked && !sourceLed && !sawNative) for (delta in backlog.sortedBy { it.startMs }) sources.send(delta)
+    nativeDeadline?.cancelAndJoin()
+    if (!blocked && !sourceLed) {
+        if (nativeDeadline != null) supplyMissingJapanese()
+        else if (!sawNative) for (delta in backlog.sortedBy { it.startMs }) sources.send(delta)
+    }
     sources.close()
     native.close()
 }

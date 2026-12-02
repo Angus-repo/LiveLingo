@@ -2,6 +2,7 @@ package app.livelingo.app
 
 import app.livelingo.core.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
@@ -59,6 +60,59 @@ class TargetLanguageOutputTest {
                 assertEquals(!filter, events.any { it.previewOnly && it.text == "次の" })
                 assertEquals(if (filter) emptyList() else listOf("次の話です。"), output(events))
             }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun sourceWritesDoNotDelayLiveChineseAndDrainInOrderEvenOnDisconnect() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val original = mutableListOf<String>()
+        val previews = mutableListOf<String>()
+        val session = async {
+            assertFailsWith<TranslationFailure> {
+                completeVoiceCaptions(Language.ZH_TW, { error(it) }, { delta ->
+                    if (delta.channel == TranscriptChannel.INPUT) {
+                        gate.await()
+                        original += delta.text
+                    } else if (delta.previewOnly) previews += delta.text
+                }) { accept, _ ->
+                    accept(TranscriptDelta(TranscriptChannel.INPUT, "请", 1, 50))
+                    accept(TranscriptDelta(TranscriptChannel.INPUT, "检查", 50, 100))
+                    runCurrent()
+                    throw TranslationFailure("disconnected")
+                }
+            }
+        }
+        runCurrent()
+        try {
+            assertEquals("請檢查", previews.last())
+            assertTrue(original.isEmpty())
+            assertFalse(session.isCompleted)
+        } finally { gate.complete(Unit) }
+        session.await()
+        assertEquals(listOf("请", "检查"), original)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun fastPaceSubmitsCompletedClausesEarlierAndKeepsSplitNumbersTogether() = runTest {
+        for (pace in TranslationPace.entries) {
+            val calls = mutableListOf<String>()
+            completeVoiceCaptions(Language.ZH_TW, { calls += it; "收到。" }, {}, pace = pace) { accept, _ ->
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "開始。", 0, 100))
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "When ready,", 101, 700))
+                advanceTimeBy(226); runCurrent()
+                assertEquals(if (pace == TranslationPace.FAST) listOf("When ready,") else emptyList(), calls)
+                advanceTimeBy(225); runCurrent()
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "we are ready;", 701, 1700))
+                runCurrent()
+                assertEquals(if (pace == TranslationPace.FAST) 2 else 1, calls.size)
+                advanceTimeBy(451); runCurrent()
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "The total is 1,", 1701, 2700))
+                advanceTimeBy(226); runCurrent()
+                assertEquals(2, calls.size)
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "000.", 2701, 2800))
+            }
+            assertEquals(listOf("When ready,", "we are ready;", "The total is 1,000."), calls)
         }
     }
 

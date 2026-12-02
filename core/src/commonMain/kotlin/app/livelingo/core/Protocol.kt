@@ -105,11 +105,16 @@ fun foundryCloseError(reason: String?, requestedByClient: Boolean): String? = wh
     else -> "Foundry 提前結束翻譯，已保留收到的逐字稿。"
 }
 
-fun parseFoundryEvent(text: String): FoundryEvent {
+fun parseFoundryEvent(text: String): FoundryEvent = parseFoundryEvent(parseFoundryEnvelope(text))
+
+fun parseFoundryEnvelope(text: String): JsonObject {
     if (text.length > MAX_FOUNDRY_FRAME_BYTES) throw FoundryProtocolException("Foundry 回傳的事件超過大小限制。")
-    val event = try { WireJson.parseToJsonElement(text).jsonObject } catch (_: Exception) {
+    return try { WireJson.parseToJsonElement(text).jsonObject } catch (_: Exception) {
         throw FoundryProtocolException("Foundry 回傳無法辨識的事件格式。")
     }
+}
+
+fun parseFoundryEvent(event: JsonObject): FoundryEvent {
     fun str(key: String): String? = (event[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
     return when (val type = str("type") ?: throw FoundryProtocolException("Foundry 事件缺少類型。")) {
         "session.started" -> {

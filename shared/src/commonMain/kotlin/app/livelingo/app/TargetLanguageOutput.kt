@@ -5,6 +5,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelAndJoin
@@ -142,6 +145,7 @@ internal suspend fun completeVoiceCaptions(
     emit: suspend (TranscriptDelta) -> Unit,
     sourceLanguage: Language = Language.AUTO,
     stream: StreamingText? = null,
+    pace: TranslationPace = TranslationPace.BALANCED,
     collect: suspend (suspend (TranscriptDelta) -> Unit, suspend () -> Unit) -> Unit,
 ) = coroutineScope {
     val native = Channel<TranscriptDelta>(32)
@@ -161,7 +165,7 @@ internal suspend fun completeVoiceCaptions(
         }
     }
     val plain: StreamingText = { text, _ -> repair(text) }
-    val sourceJob = launch { deliverSourceSentences(sources, target, sourceLanguage, stream ?: plain, emit, live = true) }
+    val sourceJob = launch { deliverSourceSentences(sources, target, sourceLanguage, stream ?: plain, emit, live = true, pace = pace) }
     var prefixJob: Job? = null
     suspend fun switchToSource() {
         sourceLed = true
@@ -200,8 +204,7 @@ internal suspend fun completeVoiceCaptions(
         switchToSource()
         for (event in tail) sources.send(event)
     }
-    collect({ delta ->
-        if (delta.channel == TranscriptChannel.INPUT) emit(delta)
+    suspend fun route(delta: TranscriptDelta) {
         routing.withLock {
             if (delta.channel == TranscriptChannel.INPUT) {
                 if (!blocked) {
@@ -232,15 +235,38 @@ internal suspend fun completeVoiceCaptions(
                 native.send(delta.copy(voiceOrigin = if (blocked) VoiceOrigin.STANDARD else VoiceOrigin.NATIVE_PREVIEW))
             }
         }
-    }, {
-        routing.withLock {
-            blocked = true
-            nativeDeadline?.cancel()
-            backlog.clear()
-            sourceJob.cancelAndJoin()
-            prefixJob?.cancelAndJoin()
-        }
-    })
+    }
+
+    // Publishing an original also journals and saves it. Let the socket and translation
+    // workers proceed while those writes suspend, with bounded backpressure and FIFO order.
+    val originals = Channel<TranscriptDelta>(16)
+    val writer = launch(start = CoroutineStart.UNDISPATCHED) {
+        withContext(NonCancellable) { for (original in originals) emit(original) }
+    }
+    suspend fun drainOriginals() {
+        originals.close()
+        withContext(NonCancellable) { writer.join() }
+    }
+    try {
+        collect({ delta ->
+            if (delta.channel == TranscriptChannel.INPUT) {
+                if (blocked) emit(delta) else originals.send(delta)
+            }
+            route(delta)
+        }, {
+            routing.withLock {
+                blocked = true
+                nativeDeadline?.cancel()
+                backlog.clear()
+                sourceJob.cancelAndJoin()
+                prefixJob?.cancelAndJoin()
+            }
+            drainOriginals()
+        })
+    } finally {
+        // Flush accepted originals even if the transport disconnects or the user stops.
+        drainOriginals()
+    }
     nativeDeadline?.cancelAndJoin()
     if (!blocked && !sourceLed) {
         if (nativeDeadline != null) supplyMissingJapanese()
@@ -275,9 +301,20 @@ private fun withWordSpacing(previous: String, current: String): String =
     if (previous in listOf(".", "?", "!") && current.firstOrNull()?.latin() == true) " $current"
     else separatedTranscript(previous, current)
 
+// An isolated comma after a digit may be the first half of a grouped number.
+private fun String.endsAtClause(): Boolean {
+    val end = indexOfLast { !it.isWhitespace() }
+    return when (getOrNull(end)) {
+        '；', ';' -> true
+        '，', ',' -> getOrNull(end - 1)?.isDigit() != true
+        else -> false
+    }
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 private suspend fun deliverSourceSentences(input: ReceiveChannel<TranscriptDelta>, target: Language, sourceLanguage: Language,
-    translate: StreamingText, emit: suspend (TranscriptDelta) -> Unit, live: Boolean) = coroutineScope {
+    translate: StreamingText, emit: suspend (TranscriptDelta) -> Unit, live: Boolean,
+    pace: TranslationPace = TranslationPace.BALANCED) = coroutineScope {
     val ready = Channel<TranscriptDelta>(48)
     var slot = 0
     var pending: TranscriptDelta? = null
@@ -303,9 +340,10 @@ private suspend fun deliverSourceSentences(input: ReceiveChannel<TranscriptDelta
         }
     }
     while (true) {
+        val shortClause = live && pace == TranslationPace.FAST && pending?.text?.endsAtClause() == true
         val next = if (pending == null) input.receiveCatching() else select<kotlinx.coroutines.channels.ChannelResult<TranscriptDelta>?> {
             input.onReceiveCatching { it }
-            onTimeout(450) { null }
+            onTimeout(if (shortClause) 225L else 450L) { null }
         }
         if (next == null) { queue(); continue }
         val delta = next.getOrNull() ?: break
@@ -325,7 +363,9 @@ private suspend fun deliverSourceSentences(input: ReceiveChannel<TranscriptDelta
             val local = localChinese(span.text, target, sourceLanguage)
             if (live && local != null) emit(span.copy(channel = TranscriptChannel.OUTPUT, text = local, voiceSlot = slot, previewOnly = true))
             val possibleDecimal = piece.endsWith('.') && piece.getOrNull(piece.lastIndex - 1)?.isDigit() == true
-            if ((!possibleDecimal && sentenceEnd.containsMatchIn(piece)) || span.text.length >= 1800) queue()
+            val fastClause = live && pace == TranslationPace.FAST && local == null &&
+                span.endMs - span.startMs >= 900 && span.text.endsAtClause()
+            if (fastClause || (!possibleDecimal && sentenceEnd.containsMatchIn(piece)) || span.text.length >= 1800) queue()
             else if (live && local == null && span.endMs - span.startMs >= 1_800) {
                 // Continuous speech may have no sentence breaks. Send completed words and
                 // leave the trailing token intact for the next source packet.

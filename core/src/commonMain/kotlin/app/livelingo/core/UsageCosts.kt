@@ -133,13 +133,16 @@ fun chatUsage(root: JsonObject, id: String, kind: UsageKind): UsageSample {
 }
 
 fun liveUsage(payload: String): UsageSample? = runCatching {
-    val event = WireJson.parseToJsonElement(payload).jsonObject
-    val type = (event["type"] as? JsonPrimitive)?.content
-    if (type !in setOf("session.usage.updated", "session.closed")) return@runCatching null
-    val seconds = ((event["usage"] as? JsonObject)?.get("seconds") as? JsonPrimitive)?.doubleOrNull
-        ?.takeIf { it.isFinite() && it in 0.0..604_800.0 } ?: return@runCatching null
-    UsageSample("voice", UsageKind.VOICE, seconds = seconds, final = type == "session.closed")
+    liveUsage(WireJson.parseToJsonElement(payload).jsonObject)
 }.getOrNull()
+
+fun liveUsage(event: JsonObject): UsageSample? {
+    val type = (event["type"] as? JsonPrimitive)?.content
+    if (type !in setOf("session.usage.updated", "session.closed")) return null
+    val seconds = ((event["usage"] as? JsonObject)?.get("seconds") as? JsonPrimitive)?.doubleOrNull
+        ?.takeIf { it.isFinite() && it in 0.0..604_800.0 } ?: return null
+    return UsageSample("voice", UsageKind.VOICE, seconds = seconds, final = type == "session.closed")
+}
 
 enum class CostPeriod(val label: String, val points: Int) { DAY("每日", 30), WEEK("每週", 12), MONTH("每月", 12) }
 private const val DAY_MS = 86_400_000L

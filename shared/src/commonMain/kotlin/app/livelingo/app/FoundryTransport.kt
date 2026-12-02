@@ -207,7 +207,10 @@ class KtorFoundryTransport internal constructor(
             val code = runCatching { socket?.peerCloseCode() }.getOrNull()
             return TranslationFailure(failure.message.orEmpty(), failure.diagnostic?.copy(webSocketCloseCode = safeWebSocketCloseCode(code)))
         }
-        fun decode(payload: String): FoundryEvent = try { parseFoundryEvent(payload) }
+        fun decode(payload: String): Pair<FoundryEvent, JsonObject> = try {
+            val envelope = parseFoundryEnvelope(payload)
+            parseFoundryEvent(envelope) to envelope
+        }
         catch (failure: FoundryProtocolException) {
             val fields = safeJsonErrorFields(payload, key)
             val message = if (failure.isProviderError) foundryProviderError(fields.providerCode ?: fields.providerType)
@@ -240,7 +243,7 @@ class KtorFoundryTransport internal constructor(
                 active.send(if (minimalProbe) foundryProbePayload(connection) else foundryStartPayload(connection, settings))
                 while (true) {
                     val event = decode(active.receive() ?: throw TranslationFailure("Foundry 在準備完成前已中斷連線。", FoundryDiagnostic(stage, "CONNECTION_CLOSED")))
-                    when (event) {
+                    when (event.first) {
                         is FoundryEvent.Ready -> break
                         FoundryEvent.ContentFiltered -> throw TranslationFailure(foundryProviderError("content_filter") + "工作階段尚未啟動，未開始收音。",
                             FoundryDiagnostic(stage, "CONTENT_FILTER", providerCode = "content_filter"))
@@ -251,7 +254,6 @@ class KtorFoundryTransport internal constructor(
             }
             stage = FoundryStages.STREAM
             usageClock = TimeSource.Monotonic.markNow()
-            reportUsage(UsageSample("voice", UsageKind.VOICE, estimated = true))
             onReady()
             val stopRequested = CompletableDeferred<Unit>()
             sender = launch {
@@ -272,6 +274,9 @@ class KtorFoundryTransport internal constructor(
                 stopRequested.complete(Unit)
                 active.sendBounded(FOUNDRY_CLOSE_PAYLOAD, stage)
             }
+            // Begin capture and sending as soon as the handshake completes, including
+            // while the initial usage checkpoint is being persisted.
+            reportUsage(UsageSample("voice", UsageKind.VOICE, estimated = true))
             drainDeadline = launch {
                 stopRequested.await()
                 val ahead = (sentAudioBytes / 48 - (usageClock?.elapsedNow()?.inWholeMilliseconds ?: 0)).coerceIn(0, 120_000)
@@ -287,22 +292,22 @@ class KtorFoundryTransport internal constructor(
                 catch (_: TimeoutCancellationException) { throw TranslationFailure("Foundry 超過 90 秒沒有回應，已停止收音並保留收到的字幕。", FoundryDiagnostic(stage, "TIMEOUT")) }
                     ?: throw if (pendingFilter != null) disconnectedAfterFilter()
                     else TranslationFailure("Foundry 連線已中斷；已收到的字幕已保留，最後一句可能不完整。", FoundryDiagnostic(stage, "CONNECTION_CLOSED"))
-                liveUsage(payload)?.let { usage ->
+                val (event, root) = decode(payload)
+                liveUsage(root)?.let { usage ->
                     lastUsageSeconds = maxOf(lastUsageSeconds, usage.seconds)
                     finalUsage = usage.final
                     reportUsage(if (usage.final) usage else usage.copy(seconds = lastUsageSeconds))
                 }
                 // No backend delegation is configured by this app. Surface unexpected billed work as unpriced.
-                runCatching { WireJson.parseToJsonElement(payload).jsonObject }.getOrNull()?.let { root ->
+                if (root.eventString("type") == "response.event") {
                     val nested = root["event"] as? JsonObject
-                    if ((root["type"] as? JsonPrimitive)?.content == "response.event" &&
-                        (nested?.get("type") as? JsonPrimitive)?.content in setOf("response.completed", "response.failed", "response.incomplete")) {
+                    if (nested?.eventString("type") in setOf("response.completed", "response.failed", "response.incomplete")) {
                         val response = nested?.get("response") as? JsonObject
                         val id = (response?.get("id") as? JsonPrimitive)?.content ?: "unknown-${backendCount++}"
                         if (backendIds.add(id)) reportUsage(UsageSample("backend-$id", UsageKind.BACKEND, known = false, final = true))
                     }
                 }
-                when (val event = decode(payload)) {
+                when (event) {
                     is FoundryEvent.Transcript -> {
                         pendingFilter = null
                         onTranscript(event.delta)

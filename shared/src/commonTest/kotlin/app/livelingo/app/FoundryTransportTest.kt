@@ -54,6 +54,27 @@ private class Harness(scope: CoroutineScope, val socket: FakeFoundrySocket = Fak
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FoundryTransportTest {
+    @Test fun firstAudioCanReachTheSocketWhileInitialUsageIsBeingSaved() = runTest {
+        val socket = FakeFoundrySocket()
+        val transport = KtorFoundryTransport(FoundrySocketFactory { _, _ -> socket })
+        val audio = Channel<ByteArray>(1)
+        val saved = CompletableDeferred<Unit>()
+        transport.setUsageListener { saved.await() }
+        val session = launch {
+            transport.run(FoundryConnection("https://example.openai.azure.com", "live"), "key", SessionSettings(), audio,
+                onReady = { audio.send(byteArrayOf(1, 0)) }, onTranscript = {})
+        }
+        runCurrent()
+        assertEquals(listOf("session.start"), socket.sentTypes)
+        socket.incoming.send(STARTED)
+        runCurrent()
+        try { assertEquals(listOf("session.start", "session.input_audio.append"), socket.sentTypes) }
+        finally { saved.complete(Unit); audio.close() }
+        runCurrent()
+        socket.incoming.send(CLOSED)
+        session.join()
+    }
+
     @Test fun startupServiceErrorsWithoutKnownCodeRemainProviderErrorsAndNeverStartAudio() = runTest {
         for (provider in ModelProvider.entries) {
             for (code in listOf("null", "\"private-test-key\"", "\"unknown_parameter\"")) {

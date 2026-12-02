@@ -14,6 +14,23 @@ enum class SpeechModel(val modelId: String, val label: String, val description: 
     fun supportedBy(provider: ModelProvider): Boolean = provider == ModelProvider.FOUNDRY || this != MAI_TRANSCRIBE
 }
 
+/** A selectable API model can reuse an existing speech protocol and its persisted settings. */
+data class SpeechModelPreset(
+    val kind: SpeechModel,
+    val modelId: String = kind.modelId,
+    val label: String = kind.label,
+    val provider: ModelProvider? = null,
+) {
+    fun supportedBy(service: ModelProvider) = (provider == null || provider == service) && kind.supportedBy(service)
+}
+
+val speechModelPresets = listOf(
+    SpeechModelPreset(SpeechModel.GPT_LIVE, "gpt-live-1.1", "GPT-Live 1.1", ModelProvider.OPENAI)
+) + SpeechModel.entries.map { SpeechModelPreset(it) }
+
+fun openAiSpeechPreset(modelId: String): SpeechModelPreset? =
+    speechModelPresets.firstOrNull { it.modelId == modelId && it.supportedBy(ModelProvider.OPENAI) }
+
 @Serializable
 enum class TextModel(val modelId: String, val label: String, val effort: String?) {
     GPT6_LUNA("gpt-6-luna", "GPT-6 Luna（建議）", "none"),

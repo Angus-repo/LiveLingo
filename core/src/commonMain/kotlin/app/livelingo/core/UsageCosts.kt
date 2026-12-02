@@ -42,7 +42,7 @@ data class CostRates(
 
 fun FoundryConnection.defaultCostRates(): CostRates {
     // Azure GPT-Live pricing and arbitrary OpenAI IDs cannot be inferred from a display label.
-    val knownSpeech = provider == ModelProvider.FOUNDRY || deployment == speechModel.modelId
+    val knownSpeech = provider == ModelProvider.FOUNDRY || openAiSpeechPreset(deployment)?.kind == speechModel
     val speech = if (!knownSpeech) null else when (speechModel) {
         SpeechModel.GPT_LIVE -> if (provider == ModelProvider.OPENAI) 0.05 else null
         SpeechModel.REALTIME_TRANSLATE -> 0.034
@@ -61,7 +61,8 @@ fun FoundryConnection.defaultCostRates(): CostRates {
         if (provider == ModelProvider.OPENAI && sourceTranscriptionModel == "gpt-realtime-whisper") 0.017 else null,
         prices.getOrNull(0), prices.getOrNull(1), prices.getOrNull(2),
         if (provider == ModelProvider.FOUNDRY) "Foundry Global Standard 參考價；未確認費率請填寫。快取費率空白時按一般輸入估算。"
-        else "OpenAI Standard 短上下文參考價；未含區域加價及特殊快取寫入費用。")
+        else "OpenAI Standard 短上下文參考價；未含區域加價及特殊快取寫入費用。",
+        checkedDate = priceCheckedDates())
 }
 
 fun FoundryConnection.costRateKey(): String = listOf(provider.name, apiBaseUrl(), speechModel.name,

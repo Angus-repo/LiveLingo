@@ -17,6 +17,7 @@ internal data class LiveVideoStatus(
     val phase: SharePhase = SharePhase.OFF,
     val source: LiveVideoSource? = null,
     val front: Boolean = false,
+    val readingText: Boolean = false,
     val notice: String? = null,
 )
 
@@ -24,8 +25,12 @@ internal data class VideoCallbacks(
     val ready: () -> Unit,
     val transcript: suspend (TranscriptDelta) -> Unit,
     val usage: suspend (UsageSample) -> Unit,
-    val notice: (String) -> Unit,
+    val notice: suspend (String) -> Unit,
     val stopping: () -> Unit = {},
+    val stats: VideoCaptionStats = VideoCaptionStats(),
+    val level: (Float) -> Unit = {},
+    val translateView: (suspend (String) -> String)? = null,
+    val viewCaption: suspend (TranscriptDelta) -> Unit = transcript,
 )
 
 // Optional platform capability. Camera selection and projection grants never enter saved preferences.
@@ -77,6 +82,7 @@ internal class VideoClock(private val nowMs: () -> Long) {
         sharing = null
     }
     fun stop() { hide(); if (stopped == null) stopped = nowMs() }
+    fun elapsedMs() = started?.let { ((stopped ?: nowMs()) - it).coerceAtLeast(0L) } ?: 0L
     fun samples(reported: UsageSample?, final: Boolean): List<UsageSample> {
         val start = started ?: return emptyList()
         val now = stopped ?: nowMs()
@@ -153,5 +159,48 @@ internal suspend fun receiveLiveVideo(
         if (!finalUsage && currentCoroutineContext().isActive) clock.samples(null, true).forEach {
             callbacks.usage(if (it.kind == UsageKind.VOICE && it.seconds < lastReported) it.copy(seconds = lastReported) else it)
         }
+    }
+}
+
+/** View results go straight to the display. Only speech participates in the first-output timeout. */
+internal suspend fun LiveVideo.runCaptioned(
+    request: LiveVideoRequest, connection: FoundryConnection, key: String, settings: SessionSettings,
+    callbacks: VideoCallbacks, createTranslator: () -> TextTranslator,
+) {
+    val stats = callbacks.stats
+    fun count(delta: TranscriptDelta) {
+        if (delta.text.isNotBlank()) {
+            if (delta.channel == TranscriptChannel.INPUT) stats.nativeInput++ else stats.nativeOutput++
+        }
+    }
+    if (connection.textDeployment.isBlank()) {
+        run(request, connection, key, settings, callbacks.copy(transcript = { count(it); callbacks.transcript(it) }))
+        return
+    }
+    val lazyTranslator = lazy {
+        createTranslator().also { translator ->
+            translator.setUsageListener { sample -> callbacks.usage(sample.copy(id = "video-${sample.id}")) }
+        }
+    }
+    val translate: suspend (String) -> String = { text ->
+        lazyTranslator.value.translate(connection, key, settings, text, "")
+    }
+    try {
+        completeVoiceCaptions(settings.targetLanguage, repair = translate, sourceLanguage = settings.sourceLanguage,
+            pace = settings.pace, firstMissingOnly = true, emit = { delta ->
+                if (!delta.previewOnly && delta.channel == TranscriptChannel.OUTPUT && delta.voiceOrigin == VoiceOrigin.FROM_SOURCE)
+                    stats.repaired++
+                callbacks.transcript(delta)
+            }, stream = { text, preview ->
+                lazyTranslator.value.stream(connection, key, settings, text, "", preview)
+            }) { receive, filtered ->
+                run(request, connection, key, settings, callbacks.copy(
+                    transcript = { count(it); receive(it) },
+                    notice = { filtered(); callbacks.notice(it) },
+                    translateView = translate,
+                ))
+            }
+    } finally {
+        if (lazyTranslator.isInitialized()) lazyTranslator.value.close()
     }
 }

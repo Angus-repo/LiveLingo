@@ -443,6 +443,18 @@ class AppController(
             replayingSavedAudio = replayOnly, videoSession = videoRequest != null, pendingInWindow = 0, translationDrafts = emptyMap())
         sessionJob = scope.launch {
             var listeningStarted = false
+            val videoStats = VideoCaptionStats()
+            var meterTicks = 0
+            var signalTicks = 0
+            var silencedTicks = 0
+            fun updateMeter(status: AudioInputStatus) {
+                if (mutable.value.current?.id != record.id ||
+                    mutable.value.phase !in setOf(ConnectionPhase.LISTENING, ConnectionPhase.RECONNECTING)) return
+                meterTicks++
+                if (status.signalPresent) signalTicks++
+                if (status.silencedBySystem) silencedTicks++
+                mutable.value = mutable.value.copy(audioInputStatus = status)
+            }
             var stage = "prepare_input"
             var recoveryJournal: AudioJournal? = null
             var attempt = 0
@@ -464,7 +476,9 @@ class AppController(
                 if (videoRequest != null) {
                     // WebRTC owns both media tracks. Never run AudioRecord or the replay journal in parallel.
                     stage = "webrtc_connect"
-                    checkNotNull(video).run(videoRequest, connection, sessionApiKey, settings, VideoCallbacks(
+                    checkNotNull(video).runCaptioned(videoRequest, connection, sessionApiKey, settings, VideoCallbacks(
+                        stats = videoStats,
+                        level = { level -> updateMeter(AudioInputStatus(level = level, signalPresent = level > 0.0221f)) },
                         ready = {
                             ensureActive()
                             if (mutable.value.phase != ConnectionPhase.CONNECTING) throw CancellationException()
@@ -476,8 +490,19 @@ class AppController(
                         },
                         transcript = { delta ->
                             val label = mutable.value.speaker.takeIf { it != "未標記" && delta.channel == TranscriptChannel.INPUT }
-                            appendCaption(record.id, TranscriptFragment(services.uniqueId(), delta.channel, delta.startMs,
-                                delta.endMs, delta.text, label), rawDelta = true)
+                            val fragment = TranscriptFragment(services.uniqueId(), delta.channel, delta.startMs, delta.endMs, delta.text, label)
+                            when {
+                                delta.previewOnly -> showVoiceDraft(delta)
+                                delta.translationPending -> {
+                                    val current = checkNotNull(mutable.value.current)
+                                    replaceRecord(current.copy(pendingTranslations = current.pendingTranslations + fragment,
+                                        captionConnection = connection), delta.voiceSlot)
+                                    mutable.value = mutable.value.copy(transcriptSaved = false)
+                                    persistCurrentTranscript(record.id)
+                                    mutable.value = mutable.value.copy(transcriptSaved = true)
+                                }
+                                else -> appendCaption(record.id, fragment, rawDelta = true, settledSlot = delta.voiceSlot)
+                            }
                         },
                         usage = { recordUsage(record.id, it) },
                         stopping = { mutable.value = mutable.value.copy(phase = ConnectionPhase.STOPPING) },
@@ -485,16 +510,13 @@ class AppController(
                             mutable.value.current?.let { replaceRecord(it.copy(contentFilterCount = it.contentFilterCount + 1)) }
                             mutable.value = mutable.value.copy(streamNotice = message, transcriptSaved = false)
                         },
-                    ))
+                    )) { HttpTextTranslator(services.createHttpClient()) }
                     return@launch
                 }
                 // Android must create its microphone foreground service while Activity is visible,
                 // not after the potentially slow Foundry handshake.
                 try {
-                    if (!replayOnly) services.microphone.prepareSource(settings.audioSource, onStatus = { status ->
-                        if (mutable.value.current?.id == record.id && mutable.value.phase in setOf(ConnectionPhase.LISTENING, ConnectionPhase.RECONNECTING))
-                            mutable.value = mutable.value.copy(audioInputStatus = status)
-                    }, onError = { microphoneFailed(it, record.id) })
+                    if (!replayOnly) services.microphone.prepareSource(settings.audioSource, onStatus = ::updateMeter, onError = { microphoneFailed(it, record.id) })
                     ensureActive()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -750,7 +772,12 @@ class AppController(
                     replayingSavedAudio = false, videoSession = false,
                 )
                 val endState = mutable.value
-                trace("session_end", "transcript_saved=${endState.transcriptSaved} pending_text=${endState.current?.pendingCaptions()?.size ?: 0} " +
+                val fragments = endState.current?.fragments.orEmpty()
+                val inputChars = fragments.sumOf { if (it.channel == TranscriptChannel.INPUT) it.text.length else 0 }
+                val outputChars = fragments.sumOf { if (it.channel == TranscriptChannel.OUTPUT) it.text.length else 0 }
+                val counts = "input_chars=$inputChars output_chars=$outputChars meter_ticks=$meterTicks signal_ticks=$signalTicks silenced_ticks=$silencedTicks"
+                val videoCounts = if (videoRequest == null) "" else " view_auto=${videoRequest.translateVisibleText} ${videoStats.fields()}"
+                trace("session_end", "$counts$videoCounts transcript_saved=${endState.transcriptSaved} pending_text=${endState.current?.pendingCaptions()?.size ?: 0} " +
                     "pending_audio=${record.id in endState.pendingAudioIds}")
                 // Do not dismiss the Android foreground service until the final network
                 // frames and transcript writes have completed.
@@ -760,7 +787,7 @@ class AppController(
     }
 
     private suspend fun appendCaption(id: String, fragment: TranscriptFragment, completedPendingId: String? = null,
-                                      rawDelta: Boolean = false) {
+                                      rawDelta: Boolean = false, settledSlot: Int = 0) {
         val record = mutable.value.current?.takeIf { it.id == id } ?: throw TranslationFailure("逐字稿已變更。")
         val formatted = if (rawDelta) fragment
         else if (record.settings.audioSource == AudioSource.TEAMS_CAPTIONS) {
@@ -773,7 +800,7 @@ class AppController(
             fragment.copy(text = if (separatedTranscript(text, after) != after) "$text " else text)
         }
         replaceRecord(record.copy(fragments = record.fragments + formatted,
-            pendingTranslations = record.pendingTranslations.filterNot { it.id == completedPendingId }), if (fragment.channel == TranscriptChannel.OUTPUT) 0 else -1)
+            pendingTranslations = record.pendingTranslations.filterNot { it.id == completedPendingId }), if (fragment.channel == TranscriptChannel.OUTPUT) settledSlot else -1)
         mutable.value = mutable.value.copy(transcriptSaved = false)
         try { persistCurrentTranscript(id) }
         catch (e: CancellationException) { throw e }

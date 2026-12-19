@@ -146,6 +146,9 @@ internal suspend fun completeVoiceCaptions(
     sourceLanguage: Language = Language.AUTO,
     stream: StreamingText? = null,
     pace: TranslationPace = TranslationPace.BALANCED,
+    textModelAvailable: Boolean = true,
+    // WebRTC has no two-minute audio windows. Keep native speech intact if it is working.
+    firstMissingOnly: Boolean = false,
     collect: suspend (suspend (TranscriptDelta) -> Unit, suspend () -> Unit) -> Unit,
 ) = coroutineScope {
     val native = Channel<TranscriptDelta>(32)
@@ -193,9 +196,10 @@ internal suspend fun completeVoiceCaptions(
     // service the first opportunity to translate them, even when a sentence includes a name in Latin.
     val japaneseTarget = target == Language.JAPANESE && sourceLanguage != Language.JAPANESE
     val routing = Mutex()
+    var firstOutputDeadline: Job? = null
     var nativeDeadline: Job? = null
     var sourceCountAtNativeOutput = 0
-    suspend fun supplyMissingJapanese() {
+    suspend fun supplyMissingOutput() {
         // Native timestamps use a different clock. Reconcile the earlier prefix via the
         // existing ordered replacement path and stream any newer source through the live worker.
         val covered = if (nativePrefix.isEmpty()) 0 else sourceCountAtNativeOutput
@@ -209,23 +213,44 @@ internal suspend fun completeVoiceCaptions(
             if (delta.channel == TranscriptChannel.INPUT) {
                 if (!blocked) {
                     if (!sourceLed) {
-                        delta.text.mapNotNullTo(scripts) { it.speechScript() }
+                        if (firstMissingOnly && sawNative) return@withLock
+                        if (!firstMissingOnly) delta.text.mapNotNullTo(scripts) { it.speechScript() }
                         val ambiguousHan = japaneseTarget && SpeechScript.HAN in scripts &&
                             SpeechScript.KANA !in scripts && SpeechScript.HANGUL !in scripts
                         if (ambiguousHan) {
-                            if (nativeDeadline == null) nativeDeadline = launch {
+                            firstOutputDeadline?.cancel()
+                            if (textModelAvailable && nativeDeadline == null) nativeDeadline = launch {
                                 delay(2_000)
-                                routing.withLock { if (!blocked && !sourceLed) supplyMissingJapanese() }
+                                routing.withLock { if (!blocked && !sourceLed) supplyMissingOutput() }
                             }
                         } else if (scripts.size > 1 || scripts.any { it.usedBy(target) }) {
+                            firstOutputDeadline?.cancel()
                             nativeDeadline?.cancel()
                             switchToSource()
+                        } else if (textModelAvailable && !sawNative && firstOutputDeadline == null &&
+                            delta.text.any { it.isLetterOrDigit() }) {
+                            // A source-only window can last two minutes. Start the clock once, not
+                            // on every token, and use the normal ordered translator if speech stays silent.
+                            firstOutputDeadline = launch {
+                                delay(2_500)
+                                routing.withLock {
+                                    if (!blocked && !sourceLed && !sawNative) supplyMissingOutput()
+                                }
+                            }
                         }
                     }
                     if (sourceLed) sources.send(delta) else backlog += delta
                 }
             } else if (!sourceLed || blocked) {
-                if (delta.text.isNotBlank()) sawNative = true
+                if (delta.text.isNotBlank()) {
+                    sawNative = true
+                    firstOutputDeadline?.cancel()
+                    if (firstMissingOnly) backlog.clear()
+                }
+                if (firstMissingOnly) {
+                    if (delta.text.isNotBlank() || sawNative) emit(delta)
+                    return@withLock
+                }
                 if (japaneseTarget && delta.text.any { it.kana() || it.han() } &&
                     !needsTargetTranslation(delta.text, target)) {
                     nativeDeadline?.cancel()
@@ -256,6 +281,7 @@ internal suspend fun completeVoiceCaptions(
         }, {
             routing.withLock {
                 blocked = true
+                firstOutputDeadline?.cancel()
                 nativeDeadline?.cancel()
                 backlog.clear()
                 sourceJob.cancelAndJoin()
@@ -267,9 +293,13 @@ internal suspend fun completeVoiceCaptions(
         // Flush accepted originals even if the transport disconnects or the user stops.
         drainOriginals()
     }
-    nativeDeadline?.cancelAndJoin()
+    // A deadline already moving the backlog to the worker must finish before closing its queue.
+    routing.withLock {
+        firstOutputDeadline?.cancel()
+        nativeDeadline?.cancel()
+    }
     if (!blocked && !sourceLed) {
-        if (nativeDeadline != null) supplyMissingJapanese()
+        if (nativeDeadline != null) supplyMissingOutput()
         else if (!sawNative) for (delta in backlog.sortedBy { it.startMs }) sources.send(delta)
     }
     sources.close()

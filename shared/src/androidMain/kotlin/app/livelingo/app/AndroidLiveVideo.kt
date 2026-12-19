@@ -51,13 +51,13 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
     override suspend fun run(request: LiveVideoRequest, connection: FoundryConnection, key: String,
                              settings: SessionSettings, callbacks: VideoCallbacks): Unit = coroutineScope {
         check(call == null && connection.supportsVideo() && settings.audioSource == AudioSource.MICROPHONE)
-        val session = Call(request, this, callbacks.stopping)
+        val session = Call(request, this, callbacks)
         call = session
         state.value = LiveVideoStatus(SharePhase.CONNECTING, request.source)
         try {
             val consent = mic.prepareVideo(request.source)
             ensureActive()
-            val peer = LiveRtcPeer(context)
+            val peer = LiveRtcPeer(context, callbacks.level)
             session.peer = peer
             val offer = withTimeout(18_000) { peer.offer() }
             val client = createAndroidFoundryHttpClient()
@@ -90,7 +90,7 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         }
     }
 
-    private inner class Call(val request: LiveVideoRequest, val scope: CoroutineScope, val stopping: () -> Unit) {
+    private inner class Call(val request: LiveVideoRequest, val scope: CoroutineScope, val callbacks: VideoCallbacks) {
         var interruption: String? = null
         var peer: LiveRtcPeer? = null
         val stopped = CompletableDeferred<Unit>()
@@ -99,6 +99,8 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         private var retiring: AndroidVideoCapture? = null
         private var pending: Job? = null
         private var outputCheck: Job? = null
+        private var reader: ViewTextTranslation? = null
+        private var readerJob: Job? = null
         private val camera get() = request.source == LiveVideoSource.CAMERA
 
         private fun instruction(text: String): Boolean =
@@ -132,9 +134,31 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
                                 if (capture === next) pause("尚未送出影像，請重新分享或確認裝置編碼支援。麥克風仍在翻譯。")
                             }
                         }
-                        val synced = instruction(liveViewInstruction(request.translateVisibleText))
-                        state.value = state.value.copy(phase = SharePhase.SHARING,
-                            notice = if (synced) null else "影像指令傳送失敗，請確認連線。")
+                        callbacks.stats.shares++
+                        val translate = callbacks.translateView
+                        // With an explicit text path Live only uses video for speech context.
+                        // This avoids translating a view twice, or waiting for a spoken reply.
+                        val synced = instruction(liveViewInstruction(request.translateVisibleText && translate == null))
+                        state.value = state.value.copy(phase = SharePhase.SHARING, notice = when {
+                            !synced -> "影像指令傳送失敗，請確認連線。"
+                            !request.translateVisibleText -> "翻譯畫面上的文字，請按「翻譯畫面」。"
+                            translate == null -> "使用即時模型嘗試辨識，若沒有譯文請設定文字模型。"
+                            else -> "正在尋找畫面文字…"
+                        })
+                        if (translate != null) {
+                            val worker = ViewTextTranslation(request, callbacks.stats, next::readVisibleText, translate,
+                                publish = { text ->
+                                    if (capture === next && !stopped.isCompleted) {
+                                        val at = clock.elapsedMs()
+                                        callbacks.viewCaption(TranscriptDelta(TranscriptChannel.OUTPUT, "\n$text\n", at, at + 1))
+                                    }
+                                },
+                                status = { busy, message ->
+                                    if (capture === next) state.value = state.value.copy(readingText = busy, notice = message)
+                                })
+                            reader = worker
+                            readerJob = scope.launch { worker.run() }
+                        }
                     }
                 })
             capture = next
@@ -151,7 +175,7 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         // entire call so the microphone can never continue unnoticed after Android stops sharing.
         private fun interruptScreen(message: String) {
             interruption = "$message 已停止收音。"
-            stopping()
+            callbacks.stopping()
             stop()
         }
 
@@ -162,9 +186,11 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         }
 
         fun translate() {
-            if (state.value.phase != SharePhase.SHARING) return
+            if (state.value.phase != SharePhase.SHARING || state.value.readingText) return
+            callbacks.stats.manual++
+            reader?.let { it.requestNow(); return }
             state.value = state.value.copy(notice = if (instruction(TRANSLATE_VIEW))
-                "已要求翻譯目前畫面，請讓文字保持清晰。" else "暫時無法送出指令，請稍後再試。")
+                "已請即時模型辨識畫面。若沒有譯文，請在設定選擇文字模型後再試。" else "暫時無法送出指令，請稍後再試。")
         }
 
         fun pause(message: String) {
@@ -173,7 +199,7 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
             val wasSharing = state.value.phase == SharePhase.SHARING
             detach()
             if (wasSharing) instruction(VIEW_OFF)
-            state.value = state.value.copy(phase = SharePhase.PAUSED, notice = message)
+            state.value = state.value.copy(phase = SharePhase.PAUSED, readingText = false, notice = message)
         }
 
         fun resume() {
@@ -199,6 +225,9 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
 
         private fun detach() {
             outputCheck?.cancel()
+            readerJob?.cancel()
+            readerJob = null
+            reader = null
             preview.value = null
             clock.hide()
             val old = capture ?: return

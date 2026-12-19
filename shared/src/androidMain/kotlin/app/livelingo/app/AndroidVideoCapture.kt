@@ -25,6 +25,7 @@ import org.webrtc.Camera1Enumerator
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerator
 import org.webrtc.CameraVideoCapturer
+import org.webrtc.CapturerObserver
 import org.webrtc.EglBase
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RendererCommon
@@ -33,6 +34,7 @@ import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoCapturer
+import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
@@ -76,6 +78,7 @@ internal class AndroidVideoCapture(
     private var switching = false
     private var screenSize: Pair<Int, Int>? = null
     private val firstFrame = AtomicBoolean()
+    private val frameText = AndroidFrameText()
     private val firstFrameTimeout = Runnable {
         if (!closed && !firstFrame.get()) end("未收到影像，請確認鏡頭可用或重新授權分享畫面。")
     }
@@ -88,6 +91,19 @@ internal class AndroidVideoCapture(
     }
 
     private fun removeFirstFrameSink() { track?.removeSink(firstFrameSink) }
+
+    suspend fun readVisibleText(): String {
+        if (closed || !firstFrame.get() || switching) throw AudioCaptureFailure("請等影像穩定後再翻譯。")
+        return frameText.read {
+            // A static app may never invalidate its surface again. Ask the active projection
+            // to deliver its current texture once, without caching or retaining screenshots.
+            if (screenSize != null) try {
+                checkNotNull(helper).forceFrame()
+            } catch (_: RuntimeException) {
+                throw AudioCaptureFailure("無法取得分享畫面，請重新分享。")
+            }
+        }
+    }
 
     // The projection, camera and video-sink callbacks can all arrive on different WebRTC threads.
     private fun post(block: () -> Unit) { main.post { if (!closed) block() } }
@@ -129,6 +145,7 @@ internal class AndroidVideoCapture(
             return
         }
         switching = true
+        frameText.close()
         try {
             camera.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
                 override fun onCameraSwitchDone(isFrontCamera: Boolean) = post {
@@ -198,10 +215,20 @@ internal class AndroidVideoCapture(
             val fps = if (screen) SCREEN_FPS else CAMERA_FPS
             // ScreenCapturerAndroid ignores its fps argument. Limit outgoing frames at the source.
             sourceTrack.adaptOutputFormat(width, height, fps)
-            capture.initialize(texture, app, sourceTrack.capturerObserver)
+            val observer = sourceTrack.capturerObserver
+            // For a static screen the forced copy can have the same timestamp and be dropped
+            // by the video fps limiter. Read at the projection source in that case.
+            val delivery = if (screen) object : CapturerObserver by observer {
+                override fun onFrameCaptured(frame: VideoFrame) {
+                    observer.onFrameCaptured(frame)
+                    frameText.onFrame(frame)
+                }
+            } else observer
+            capture.initialize(texture, app, delivery)
             val local = factory.createVideoTrack("livelingo-video", sourceTrack)
             track = local
             local.addSink(firstFrameSink)
+            if (!screen) local.addSink(frameText)
             if (!sender.setTrack(local, false)) throw AudioCaptureFailure("服務未接受影像軌，請確認部署支援 GPT-Live 1.2。")
             attached = true
             capture.startCapture(width, height, fps)
@@ -255,6 +282,8 @@ internal class AndroidVideoCapture(
         if (closed) return
         closed = true
         main.removeCallbacksAndMessages(null)
+        frameText.close()
+        if (screenSize == null) runCatching { track?.removeSink(frameText) }
         if (screenSize != null && Build.VERSION.SDK_INT < 34) runCatching { displays.unregisterDisplayListener(rotation) }
         runCatching { track?.setEnabled(false) }
         if (attached) runCatching { sender.setTrack(null, false) }

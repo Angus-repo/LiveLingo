@@ -25,6 +25,7 @@ class ModelTranslationTransport(clientFactory: () -> HttpClient) : TranslationTr
         completeVoiceCaptions(settings.targetLanguage, repair = { text ->
             translator.translate(connection, apiKey, settings, text, "")
         }, emit = onTranscript, sourceLanguage = settings.sourceLanguage, pace = settings.pace,
+            textModelAvailable = connection.textDeployment.isNotBlank(),
             stream = { text, preview -> translator.stream(connection, apiKey, settings, text, "", preview) }) { receive, filtered ->
             service.run(connection, apiKey, settings, audio, onReady, receive, onNotice = { notice ->
                 if (notice.diagnostic.code == "CONTENT_FILTER") filtered()

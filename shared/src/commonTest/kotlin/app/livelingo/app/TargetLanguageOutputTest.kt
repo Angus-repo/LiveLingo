@@ -12,6 +12,76 @@ import kotlin.test.*
 
 class TargetLanguageOutputTest {
     @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun inputOnlyStartsTextTranslationDuringTheCallAndSuppressesLateDuplicates() = runTest {
+        val events = mutableListOf<TranscriptDelta>()
+        val calls = mutableListOf<String>()
+        completeVoiceCaptions(Language.ZH_TW, { error(it) }, { events += it }, stream = { text, preview ->
+            calls += text
+            preview("請")
+            if (text == "Please wait.") "請稍候。" else "請繼續。"
+        }) { accept, _ ->
+            accept(TranscriptDelta(TranscriptChannel.INPUT, "Please ", 0, 700))
+            advanceTimeBy(1_000)
+            accept(TranscriptDelta(TranscriptChannel.INPUT, "wait.", 700, 1_200))
+            advanceTimeBy(1_499); runCurrent()
+            assertTrue(calls.isEmpty())
+            advanceTimeBy(2); runCurrent()
+            assertTrue(events.any { it.previewOnly && it.text == "請" })
+            assertEquals(listOf("請稍候。"), output(events))
+            accept(TranscriptDelta(TranscriptChannel.OUTPUT, "請稍候。", 2_800, 3_500))
+            accept(TranscriptDelta(TranscriptChannel.INPUT, "Continue.", 1_300, 1_900))
+        }
+        assertEquals(listOf("Please wait.", "Continue."), calls)
+        assertEquals(listOf("請稍候。", "請繼續。"), output(events))
+        assertEquals(3, events.count { it.channel == TranscriptChannel.INPUT })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun firstNativeOutputOrNoTextDeploymentKeepsVoicePathForEntireWindow() = runTest {
+        for (available in listOf(true, false)) {
+            val events = mutableListOf<TranscriptDelta>()
+            completeVoiceCaptions(Language.ZH_TW, { error("unexpected request: $it") }, { events += it },
+                textModelAvailable = available) { accept, _ ->
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "Please wait.", 0, 600))
+                advanceTimeBy(if (available) 2_499L else 4_000L)
+                accept(TranscriptDelta(TranscriptChannel.OUTPUT, "請稍候。", 6_000, 6_800))
+                accept(TranscriptDelta(TranscriptChannel.INPUT, "Continue.", 700, 1_500))
+                advanceTimeBy(4_000); runCurrent()
+                assertEquals(listOf("請稍候。"), output(events))
+                accept(TranscriptDelta(TranscriptChannel.OUTPUT, "繼續。", 7_000, 7_500))
+            }
+            assertEquals(listOf("請稍候。", "繼續。"), output(events))
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun filteredSourceCancelsTheFirstOutputTimerAndDoesNotReplayContent() = runTest {
+        val events = mutableListOf<TranscriptDelta>()
+        completeVoiceCaptions(Language.ZH_TW, { error("unexpected request: $it") }, { events += it }) { accept, filtered ->
+            accept(TranscriptDelta(TranscriptChannel.INPUT, "A sentence.", 0, 700))
+            advanceTimeBy(2_400)
+            filtered()
+            advanceTimeBy(3_000); runCurrent()
+            assertTrue(output(events).isEmpty())
+            accept(TranscriptDelta(TranscriptChannel.OUTPUT, "後續字幕。", 3_000, 4_000))
+        }
+        assertEquals(listOf("後續字幕。"), output(events))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun blankSourceDoesNotTriggerAnEarlyFallbackForLaterSpeech() = runTest {
+        val events = mutableListOf<TranscriptDelta>()
+        completeVoiceCaptions(Language.ZH_TW, { error("unexpected request: $it") }, { events += it }) { accept, _ ->
+            accept(TranscriptDelta(TranscriptChannel.INPUT, " ", 0, 50))
+            advanceTimeBy(3_000)
+            accept(TranscriptDelta(TranscriptChannel.INPUT, "Goodbye.", 3_000, 3_900))
+            advanceTimeBy(1_200)
+            accept(TranscriptDelta(TranscriptChannel.OUTPUT, "再見。", 4_200, 5_000))
+        }
+        assertEquals(listOf("再見。"), output(events))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun chineseToJapaneseUsesNativeDeltasAsTheyArriveWithoutASecondRequest() = runTest {
         for (source in listOf(Language.AUTO, Language.ZH_TW)) {
             val events = mutableListOf<TranscriptDelta>()

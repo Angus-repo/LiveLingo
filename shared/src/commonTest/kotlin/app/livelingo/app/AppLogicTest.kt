@@ -62,6 +62,11 @@ class AppLogicTest {
         controller.state.first { !it.active }
         val record = AppRepository(base.memory).history().single()
         assertEquals("你好", liveCaptionText(record, TranscriptChannel.OUTPUT))
+        controller.downloadDiagnosticLog()
+        val summary = base.exports.last().lineSequence().last { "session_end" in it }
+        assertContains(summary, "input_chars=5 output_chars=2")
+        assertContains(summary, "live_input=1 live_output=2")
+        assertFalse("Hello" in summary || "你好" in summary || "short-key" in summary)
         assertEquals(UsageKind.VIDEO, record.usage!!.samples.single().kind)
         assertFalse(controller.state.value.videoSession)
         controller.start()

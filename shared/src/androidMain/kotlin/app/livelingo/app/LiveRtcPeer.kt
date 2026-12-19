@@ -1,10 +1,14 @@
 package app.livelingo.app
 
 import android.content.Context
+import android.media.AudioFormat
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import app.livelingo.core.MAX_FOUNDRY_FRAME_BYTES
 import java.nio.ByteBuffer
+import kotlin.math.abs
+import kotlin.math.sqrt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -32,7 +36,7 @@ import org.webrtc.SessionDescription
 import org.webrtc.audio.JavaAudioDeviceModule
 
 /** One user-started session. All methods run on Main. Detach local video before closing. */
-internal class LiveRtcPeer(context: Context) {
+internal class LiveRtcPeer(context: Context, private val onMicLevel: (Float) -> Unit = {}) {
     private val main = Handler(Looper.getMainLooper())
     private val messages = Channel<String>(128)
     val events: ReceiveChannel<String> get() = messages
@@ -40,6 +44,7 @@ internal class LiveRtcPeer(context: Context) {
     private val opened = CompletableDeferred<Unit>()
     private val terminated = CompletableDeferred<TranslationFailure>()
     private var closed = false
+    private var inputMuted = false
     private var root: EglBase? = null
     private var audioDevice: JavaAudioDeviceModule? = null
     private var ownedFactory: PeerConnectionFactory? = null
@@ -63,6 +68,29 @@ internal class LiveRtcPeer(context: Context) {
         muteInput()
         terminated.complete(error)
         messages.close(error)
+    }
+
+    // The WebRTC device chooses its own sample rate. Match the regular microphone
+    // meter's peak scale, but use elapsed time rather than a fixed 24 kHz window.
+    private val micMeter = object : JavaAudioDeviceModule.SamplesReadyCallback {
+        private var peak = 0
+        private var lastUpdate = SystemClock.elapsedRealtime()
+
+        override fun onWebRtcAudioRecordSamplesReady(samples: JavaAudioDeviceModule.AudioSamples) {
+            if (samples.audioFormat != AudioFormat.ENCODING_PCM_16BIT) return
+            val pcm = samples.data
+            for (i in 1 until pcm.size step 2) {
+                val sample = (pcm[i].toInt() shl 8) or (pcm[i - 1].toInt() and 0xff)
+                peak = maxOf(peak, abs(sample))
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastUpdate < 250) return
+            lastUpdate = now
+            val level = sqrt(peak / 32768f)
+            peak = 0
+            // Only the level crosses threads. PCM stays inside the capture callback.
+            main.post { if (!closed && !inputMuted) onMicLevel(level) }
+        }
     }
 
     private val audioErrors = object : JavaAudioDeviceModule.AudioRecordErrorCallback {
@@ -143,6 +171,7 @@ internal class LiveRtcPeer(context: Context) {
             root = EglBase.create()
             val device = JavaAudioDeviceModule.builder(app)
                 .setAudioRecordErrorCallback(audioErrors)
+                .setSamplesReadyCallback(micMeter)
                 .createAudioDeviceModule()
             audioDevice = device
             device.setSpeakerMute(true)
@@ -239,6 +268,7 @@ internal class LiveRtcPeer(context: Context) {
     }
 
     fun muteInput() {
+        inputMuted = true
         runCatching { audioDevice?.setMicrophoneMute(true) }
         runCatching { input?.setEnabled(false) }
         runCatching { connection?.setAudioRecording(false) }

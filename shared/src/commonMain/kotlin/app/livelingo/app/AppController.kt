@@ -551,7 +551,7 @@ class AppController(
                         stopping = { mutable.value = mutable.value.copy(phase = ConnectionPhase.STOPPING) },
                         notice = { message ->
                             mutable.value.current?.let { replaceRecord(it.copy(contentFilterCount = it.contentFilterCount + 1)) }
-                            mutable.value = mutable.value.copy(streamNotice = message, transcriptSaved = false)
+                            mutable.value = mutable.value.copy(streamNotice = message, transcriptSaved = false, backupStatus = null)
                         },
                     )
                     withVideoSpeechBackup(transport, connection, sessionApiKey, settings, callbacks) { guarded ->
@@ -625,6 +625,10 @@ class AppController(
                 RecoveringTranslationSession(journal, transport).run(sessionApiKey, settings, queue,
                     recoverDeferred = replayOnly,
                     manualBackup = request,
+                    onManualInterrupted = {
+                        trace("manual_asr_interrupted")
+                        mutable.value = mutable.value.copy(manualRequested = false)
+                    },
                     onDeferred = { range ->
                         trace("audio_deferred", "from_ms=${range.startBytes / 48} to_ms=${range.endBytes / 48}")
                         mutable.value = mutable.value.copy(recoveryStatus = "服務再次拒絕這段錄音，已保留供稍後補回。")

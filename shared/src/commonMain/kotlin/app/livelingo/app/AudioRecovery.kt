@@ -4,7 +4,6 @@ import app.livelingo.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -187,7 +186,8 @@ internal class RecoveringTranslationSession(
         onDeferred: (DeferredAudio) -> Unit = {},
         onVoicePreview: (TranscriptDelta) -> Unit = {},
         onSpeechBackup: () -> Unit = {},
-        manualBackup: StateFlow<Boolean>? = null,
+        manualBackup: MutableStateFlow<Boolean>? = null,
+        onManualInterrupted: () -> Unit = {},
     ) = coroutineScope {
         check(!journal.state.blocked) { "Content-filtered audio cannot be replayed" }
         val revision = MutableStateFlow(0L)
@@ -232,7 +232,7 @@ internal class RecoveringTranslationSession(
         fun manualRequested() = request?.value == true && !manualDisarmed && !filtered && backupStart == null
         // Wake an idle feeder even when the microphone has stopped delivering new frames.
         val wakeOnRequest = request?.let { signal ->
-            launch { signal.first { it }; revision.value++ }
+            launch { signal.collect { if (it) revision.value++ } }
         }
         try {
             while (true) {
@@ -370,8 +370,6 @@ internal class RecoveringTranslationSession(
                     if (filtered || backup) throw failure
                     val diagnostic = failure.diagnostic
                     val requested = manualRequested()
-                    // A failed drain must not keep cutting short each reconnect.
-                    if (requested) manualDisarmed = true
                     if (diagnostic?.code == "NO_TRANSCRIPT" && (settings.autoTranscribe || requested) &&
                         state.connection.canRecoverSpeech() && meetingWasReady && journal.state.next > start &&
                         events.none { it.text.isNotBlank() }) {
@@ -386,6 +384,12 @@ internal class RecoveringTranslationSession(
                         continue
                     }
                     if (!allowRetry()) throw failure
+                    // A failed drain must not keep cutting short each reconnect.
+                    // Discard this tap and allow a fresh request once connected.
+                    if (requested) {
+                        request?.value = false
+                        onManualInterrupted()
+                    }
                     val audioRejected = meetingWasReady && end > start && diagnostic != null &&
                         diagnostic.stage in setOf(FoundryStages.STREAM, FoundryStages.STOP) &&
                         diagnostic.code == "PROVIDER_ERROR" && diagnostic.providerType == "invalid_request_error" &&

@@ -89,7 +89,9 @@ class AppLogicTest {
         runCurrent()
         controller.requestSpeechBackup(first.id)
         assertFalse(controller.state.value.manualRequested)
+        active!!.backupStatus("正在啟動補轉錄")
         active!!.notice("filtered")
+        assertNull(controller.state.value.backupStatus)
         assertFalse(controller.state.value.canRequestBackup)
         controller.stop()
         controller.state.first { !it.active }

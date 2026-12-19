@@ -317,6 +317,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         sharing?.readingText == true -> "正在辨識並翻譯畫面文字…"
         inputText.isNotBlank() -> "已收到原文，正在等候譯文…"
         state.audioInputStatus.silencedBySystem -> "系統已將收音靜音，請檢查其他通話或錄音程式。"
+        state.streamNotice != null && !state.speechSeen -> state.streamNotice
         state.backupStatus != null -> state.backupStatus
         state.manualRequested && state.streamNotice == null -> "已要求本次補轉錄，正在等待語音字幕…"
         noSpeech && state.noAudioPackets -> "麥克風音訊尚未透過 WebRTC 送出。請檢查網路或改用純語音。"

@@ -4,6 +4,7 @@ import app.livelingo.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -186,6 +187,7 @@ internal class RecoveringTranslationSession(
         onDeferred: (DeferredAudio) -> Unit = {},
         onVoicePreview: (TranscriptDelta) -> Unit = {},
         onSpeechBackup: () -> Unit = {},
+        manualBackup: StateFlow<Boolean>? = null,
     ) = coroutineScope {
         check(!journal.state.blocked) { "Content-filtered audio cannot be replayed" }
         val revision = MutableStateFlow(0L)
@@ -220,6 +222,18 @@ internal class RecoveringTranslationSession(
         var attempt = 0
         var filtered = false
         var backupStart: Long? = null
+        // A tap is valid for this live meeting only. It never opts a later window into replay
+        // after native text has arrived, even if the text was delivered during the final drain.
+        val request = manualBackup?.takeIf {
+            !recoverDeferred && !replaying && journal.state.connection.canRecoverSpeech() &&
+                settings.audioSource != AudioSource.TEAMS_CAPTIONS
+        }
+        var manualDisarmed = false
+        fun manualRequested() = request?.value == true && !manualDisarmed && !filtered && backupStart == null
+        // Wake an idle feeder even when the microphone has stopped delivering new frames.
+        val wakeOnRequest = request?.let { signal ->
+            launch { signal.first { it }; revision.value++ }
+        }
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -271,6 +285,7 @@ internal class RecoveringTranslationSession(
                             var sentMillis = 0L
                             while (end < replayEnd && endBytes - offset < limit) {
                                 val observed = revision.value
+                                if (end > start && manualRequested()) break
                                 if (end < journal.state.next) {
                                     val bytes = journal.read(end)
                                     if (paceReplay) {
@@ -298,6 +313,7 @@ internal class RecoveringTranslationSession(
                                 onTranscript = { event ->
                                     if (event.startMs < 0 || event.endMs <= event.startMs || event.text.length > 65_536)
                                         throw TranslationFailure("服務回傳了無效的字幕時間或內容。")
+                                    if (event.text.isNotBlank()) manualDisarmed = true
                                     if (event.previewOnly) {
                                         if (publishLive) onVoicePreview(event.copy(
                                             startMs = event.startMs + offset / 48, endMs = event.endMs + offset / 48))
@@ -322,6 +338,11 @@ internal class RecoveringTranslationSession(
                                 })
                             if (!drained) throw TranslationFailure("服務提前中斷，正在保留錄音以便恢復。", FoundryDiagnostic(FoundryStages.STREAM, "CONNECTION_CLOSED"))
                         } finally { feeder.cancelAndJoin() }
+                    }
+                    // A manual switch closes the input normally. Wait for late captions and
+                    // moderation above before replaying the unacknowledged PCM.
+                    if (end > start && manualRequested()) {
+                        throw TranslationFailure("未收到字幕，已要求補轉錄。", FoundryDiagnostic(FoundryStages.STOP, "NO_TRANSCRIPT"))
                     }
                     // Never acknowledge the missing window if the second service also produced
                     // no text. Empty, quiet windows later in the call are still normal.
@@ -348,7 +369,10 @@ internal class RecoveringTranslationSession(
                     }
                     if (filtered || backup) throw failure
                     val diagnostic = failure.diagnostic
-                    if (diagnostic?.code == "NO_TRANSCRIPT" && settings.autoTranscribe &&
+                    val requested = manualRequested()
+                    // A failed drain must not keep cutting short each reconnect.
+                    if (requested) manualDisarmed = true
+                    if (diagnostic?.code == "NO_TRANSCRIPT" && (settings.autoTranscribe || requested) &&
                         state.connection.canRecoverSpeech() && meetingWasReady && journal.state.next > start &&
                         events.none { it.text.isNotBlank() }) {
                         // A user stop drains already accepted PCM. It may still need one
@@ -398,6 +422,7 @@ internal class RecoveringTranslationSession(
                 } finally { queue.cancel() }
             }
         } finally {
+            wakeOnRequest?.cancel()
             stopCapture()
             // Caller stops capture before closing audio. Preserve frames already delivered by the mic,
             // including a final frame emitted by stop(). Never cancel the capture channel here.

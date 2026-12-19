@@ -17,6 +17,112 @@ import kotlinx.serialization.encodeToString
 import kotlin.test.*
 
 class AppLogicTest {
+    @Test fun cameraWithSignalAndNoSpeechOffersOneSessionOnlyRecoveryWithoutReplayingCameraAudio() = runTest {
+        val base = FakeServices()
+        val repository = AppRepository(base.memory)
+        val prefs = AppPreferences(provider = ModelProvider.OPENAI, openaiModel = GPT_LIVE_12_ID,
+            autoTranscribe = false, aiParagraphs = false, openaiSourceTranscript = "")
+        repository.savePreferences(prefs)
+        repository.saveApiKey(prefs.connection().credentialEndpoint(), "short-key")
+        var active: VideoCallbacks? = null
+        var stop = CompletableDeferred<Unit>()
+        val camera = object : LiveVideo {
+            override val status = kotlinx.coroutines.flow.MutableStateFlow(LiveVideoStatus())
+            override suspend fun run(request: LiveVideoRequest, connection: FoundryConnection, key: String,
+                                     settings: SessionSettings, callbacks: VideoCallbacks) {
+                active = callbacks
+                callbacks.ready()
+                callbacks.stats.shares++
+                callbacks.stats.audioReports = 3
+                callbacks.stats.audioPackets = 0
+                callbacks.stats.audioBytes = 0
+                repeat(148) { callbacks.level(0.1f) }
+                stop.await()
+            }
+            override fun stop() { stop.complete(Unit) }
+            override fun pauseSharing() = Unit
+            override fun resumeSharing() = Unit
+            override fun switchCamera() = Unit
+            override fun translateView() = Unit
+            @androidx.compose.runtime.Composable override fun Preview(modifier: androidx.compose.ui.Modifier) = Unit
+        }
+        val services = object : PlatformServices by base, VideoPlatform { override val liveVideo = camera }
+        val transport = FakeTransport()
+        val controller = AppController(services, transport, StandardTestDispatcher(testScheduler))
+        val request = LiveVideoRequest(LiveVideoSource.CAMERA, false)
+        controller.startVideo(request)
+        runCurrent()
+        val state = controller.state.value
+        val first = assertNotNull(state.current)
+        assertTrue(state.canRequestBackup)
+        assertTrue(state.noAudioPackets)
+        assertEquals(0.017, first.usage?.rates?.sourcePerMinute)
+        val cb = assertNotNull(active)
+        cb.stats.audioPackets = 750
+        cb.stats.audioBytes = 65_000
+        cb.level(0f)
+        assertFalse(controller.state.value.noAudioPackets)
+        // A separate OCR result cannot disarm speech recovery.
+        cb.viewCaption(TranscriptDelta(TranscriptChannel.OUTPUT, "出口", 5, 6))
+        assertTrue(controller.state.value.canRequestBackup)
+        controller.requestSpeechBackup("stale-id")
+        assertFalse(controller.state.value.manualRequested)
+        assertEquals(0, transport.starts)
+        controller.requestSpeechBackup(first.id)
+        controller.requestSpeechBackup(first.id)
+        assertFalse(controller.state.value.canRequestBackup)
+        cb.stats.manualOffsetMs = 38_500
+        cb.pcm!!.invoke(ByteArray(4800))
+        runCurrent()
+        assertEquals(1, transport.starts)
+        assertEquals("gpt-live-transcribe", transport.connections.single().deployment)
+        transport.receiver!!.invoke(TranscriptDelta(TranscriptChannel.INPUT, "Good morning", 0, 500))
+        transport.receiver!!.invoke(TranscriptDelta(TranscriptChannel.OUTPUT, "早安", 500, 900))
+        controller.stop()
+        controller.state.first { !it.active }
+        val record = repository.history().single()
+        assertEquals(listOf("出口", "Good morning", "早安"), record.fragments.map { it.text })
+        assertEquals(listOf(5L, 38_500L, 39_000L), record.fragments.map { it.startMs })
+        assertFalse(repository.preferences().autoTranscribe)
+        stop = CompletableDeferred()
+        controller.startVideo(request)
+        runCurrent()
+        controller.requestSpeechBackup(first.id)
+        assertFalse(controller.state.value.manualRequested)
+        active!!.notice("filtered")
+        assertFalse(controller.state.value.canRequestBackup)
+        controller.stop()
+        controller.state.first { !it.active }
+        controller.downloadDiagnosticLog()
+        val log = base.exports.single()
+        for (field in listOf("auto_pref=false text_configured=true asr_eligible=true",
+                "webrtc_summary", "audio_packets=750 audio_bytes=65000", "asr=text asr_requested=true",
+                "signal_ticks=148", "asr=blocked")) assertContains(log, field)
+        assertEquals(1, log.lineSequence().count { "manual_asr_requested" in it })
+        assertFalse("Good morning" in log || "出口" in log || "short-key" in log)
+        controller.dispose()
+    }
+
+    @Test fun missingTextModelIsDistinguishedFromOptOutBeforeStartingBackup() = runTest {
+        val base = FakeServices()
+        val repository = AppRepository(base.memory)
+        val prefs = AppPreferences(provider = ModelProvider.OPENAI, openaiModel = GPT_LIVE_12_ID,
+            openaiTextModel = "", autoTranscribe = true, aiParagraphs = false)
+        repository.savePreferences(prefs)
+        repository.saveApiKey(prefs.connection().credentialEndpoint(), "short-key")
+        val controller = AppController(base, FakeTransport(), StandardTestDispatcher(testScheduler))
+        controller.start()
+        runCurrent()
+        val state = controller.state.value.copy(hadSignal = true)
+        assertFalse(state.canRequestBackup)
+        assertFalse(assertNotNull(state.current).settings.autoTranscribe)
+        controller.stop()
+        controller.state.first { !it.active }
+        controller.downloadDiagnosticLog()
+        assertContains(base.exports.single(), "auto_pref=true text_configured=false asr_eligible=false")
+        controller.dispose()
+    }
+
     @Test fun videoUsesOneTransportKeepsFinalDeltasAndDoesNotAutoShareOnNextStart() = runTest {
         val base = configuredServices()
         val stopped = CompletableDeferred<Unit>()

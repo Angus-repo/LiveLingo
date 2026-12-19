@@ -2,6 +2,7 @@ package app.livelingo.app
 
 import android.content.Context
 import android.media.AudioFormat
+import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -40,6 +41,8 @@ internal class LiveRtcPeer(
     context: Context,
     private val onMicLevel: (Float) -> Unit = {},
     private val onPcm: ((ByteArray) -> Unit)? = null,
+    private val pcmConsent: kotlinx.coroutines.flow.StateFlow<Boolean>? = null,
+    private val onAudioStats: (AudioRtpSnapshot) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val messages = Channel<String>(128)
@@ -63,6 +66,7 @@ internal class LiveRtcPeer(
     private var microphone: AudioSource? = null
     private var input: AudioTrack? = null
     private var connection: PeerConnection? = null
+    private var audio: RtpTransceiver? = null
     private var video: RtpTransceiver? = null
     private var data: DataChannel? = null
 
@@ -71,6 +75,26 @@ internal class LiveRtcPeer(
     val videoSender: RtpSender get() = checkNotNull(video).sender
 
     private val disconnect = Runnable { fail("影像連線已中斷，請確認網路後重新開始。") }
+
+    // The mic continues after video sharing is paused. Only mute or transport teardown
+    // ends polling. Never pass a full RTCStatsReport (which can contain addresses) to Main.
+    private val audioPoll = object : Runnable {
+        override fun run() {
+            if (closed || inputMuted) return
+            val peer = connection ?: return
+            try {
+                val sender = audio?.sender ?: return
+                peer.getStats(sender) { report ->
+                    val sample = AudioRtpSnapshot()
+                    report.statsMap.values.forEach { sample.add(it.type, it.members) }
+                    main.post { if (!closed && !inputMuted) onAudioStats(sample) }
+                }
+            } catch (_: RuntimeException) {
+                // Diagnostics are optional. An unavailable report must not interrupt captions.
+            }
+            main.postDelayed(this, 2_000)
+        }
+    }
 
     // Never tear down native resources on a WebRTC observer thread. In particular, a
     // resumed coroutine may close the whole session immediately after receiving an error.
@@ -91,7 +115,9 @@ internal class LiveRtcPeer(
         override fun onWebRtcAudioRecordSamplesReady(samples: JavaAudioDeviceModule.AudioSamples) {
             if (samples.audioFormat != AudioFormat.ENCODING_PCM_16BIT) return
             val pcm = samples.data
-            pcmTap?.accept(pcm, samples.sampleRate, samples.channelCount)
+            // In manual-only mode start resampling at capture time, never from a backlog
+            // of buffers on the main thread that predates the user's tap.
+            if (pcmConsent?.value != false) pcmTap?.accept(pcm, samples.sampleRate, samples.channelCount)
             for (i in 1 until pcm.size step 2) {
                 val sample = (pcm[i].toInt() shl 8) or (pcm[i - 1].toInt() and 0xff)
                 peak = maxOf(peak, abs(sample))
@@ -181,7 +207,12 @@ internal class LiveRtcPeer(
             val app = context.applicationContext
             initialize(app)
             root = EglBase.create()
+            // Match the speech-only recorder. Caption mode never plays the remote voice,
+            // so avoid the device's call-specific echo and noise processing on the mic.
             val device = JavaAudioDeviceModule.builder(app)
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                .setUseHardwareAcousticEchoCanceler(false)
+                .setUseHardwareNoiseSuppressor(false)
                 .setAudioRecordErrorCallback(audioErrors)
                 .setSamplesReadyCallback(micMeter)
                 .createAudioDeviceModule()
@@ -203,7 +234,7 @@ internal class LiveRtcPeer(
             microphone = source
             val track = factory.createAudioTrack("livelingo-mic", source)
             input = track
-            peer.addTransceiver(track, RtpTransceiverInit(RtpTransceiverDirection.SEND_RECV))
+            audio = peer.addTransceiver(track, RtpTransceiverInit(RtpTransceiverDirection.SEND_RECV))
             val type = MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO
             val transceiver = peer.addTransceiver(type, RtpTransceiverInit(RtpTransceiverDirection.SEND_ONLY))
             video = transceiver
@@ -257,10 +288,14 @@ internal class LiveRtcPeer(
     suspend fun accept(answer: String) {
         val peer = checkNotNull(connection)
         describe { peer.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
+        val direction = audio?.currentDirection
+        if (direction != RtpTransceiverDirection.SEND_RECV && direction != RtpTransceiverDirection.SEND_ONLY)
+            throw TranslationFailure("影像連線未允許傳送麥克風音訊，請重新連線或改用純語音翻譯。")
         // Only H.264 was offered. A rejected or inactive m-section is not a successful video call.
         if (video?.currentDirection != RtpTransceiverDirection.SEND_ONLY)
             throw TranslationFailure("服務未接受 H.264 影像，請確認已選用 GPT-Live 1.2 及支援影像的部署。")
         awaitStep(opened, 20_000, "WebRTC 字幕通道連線逾時，請確認網路允許 WebRTC 連線。")
+        if (!closed && !inputMuted) main.postDelayed(audioPoll, 1_000)
     }
 
     fun send(event: String): Boolean {
@@ -281,6 +316,7 @@ internal class LiveRtcPeer(
 
     fun muteInput() {
         inputMuted = true
+        main.removeCallbacks(audioPoll)
         pcmTap?.close()
         pcmHandler?.removeCallbacksAndMessages(null)
         runCatching { audioDevice?.setMicrophoneMute(true) }
@@ -301,6 +337,7 @@ internal class LiveRtcPeer(
         data = null
         // PeerConnection disposes its transceivers and senders. The application owns
         // the original microphone track, source, audio module, factory and EGL root.
+        audio = null
         video = null
         runCatching { connection?.dispose() }
         connection = null

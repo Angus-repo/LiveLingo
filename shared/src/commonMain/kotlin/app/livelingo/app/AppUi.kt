@@ -286,8 +286,10 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
             else -> liveCaptionText(outputRecord.copy(fragments = outputs + drafts), TranscriptChannel.OUTPUT)
         }
     }
+    // A translated sign on camera isn't evidence the microphone produced a caption.
     val waitingForSpeech = state.phase == ConnectionPhase.LISTENING && !state.replayingSavedAudio &&
-        current?.settings?.audioSource != AudioSource.TEAMS_CAPTIONS && inputText.isBlank() && outputText.isBlank()
+        current?.settings?.audioSource != AudioSource.TEAMS_CAPTIONS && !state.speechSeen &&
+        (state.videoSession || (inputText.isBlank() && outputText.isBlank()))
     var noSpeech by remember(current?.id, waitingForSpeech) { mutableStateOf(false) }
     LaunchedEffect(current?.id, waitingForSpeech) {
         if (waitingForSpeech) {
@@ -295,9 +297,20 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
             noSpeech = true
         }
     }
+    val offerBackup = noSpeech && state.canRequestBackup
+    val needsBackupModel = !captions && connection.provider == ModelProvider.OPENAI &&
+        connection.speechModel == SpeechModel.GPT_LIVE && connection.deployment == GPT_LIVE_12_ID &&
+        connection.textDeployment.isBlank()
+    val requestBackup = { current?.id?.let(controller::requestSpeechBackup); Unit }
     val emptyOutput = when {
         current == null -> "開始翻譯後，譯文會顯示在這裡。"
-        !state.active -> if (inputText.isBlank()) "這一段沒有收到譯文。" else "已收到原文，這一段沒有收到譯文。"
+        !state.active -> when {
+            inputText.isNotBlank() -> "已收到原文，這一段沒有收到譯文。"
+            state.hadSignal && needsBackupModel -> "這一段沒有收到字幕。請到「設定」選擇文字模型，才能補轉錄。"
+            state.hadSignal && backupAvailable && !autoTranscribe && !state.manualRequested && current.contentFilterCount == 0 ->
+                "有收音訊號，但沒收到字幕。下次開始前可開啟「自動補轉錄」。"
+            else -> "這一段沒有收到譯文。"
+        }
         state.phase == ConnectionPhase.CONNECTING -> "正在準備翻譯…"
         state.phase == ConnectionPhase.STOPPING -> "正在接收最後的字幕…"
         state.phase == ConnectionPhase.RECONNECTING -> "正在重新連線…"
@@ -305,6 +318,11 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         inputText.isNotBlank() -> "已收到原文，正在等候譯文…"
         state.audioInputStatus.silencedBySystem -> "系統已將收音靜音，請檢查其他通話或錄音程式。"
         state.backupStatus != null -> state.backupStatus
+        state.manualRequested && state.streamNotice == null -> "已要求本次補轉錄，正在等待語音字幕…"
+        noSpeech && state.noAudioPackets -> "麥克風音訊尚未透過 WebRTC 送出。請檢查網路或改用純語音。"
+        noSpeech && state.hadSignal && needsBackupModel -> "未收到語音字幕。請停止後到「設定」選擇文字模型，才能補轉錄。"
+        noSpeech && state.hadSignal -> "有收音訊號，尚未收到語音字幕。請靠近麥克風說一句完整的話。" +
+            if (sharing?.phase == SharePhase.SHARING) "要翻譯畫面文字，請按「翻譯畫面」。" else ""
         noSpeech -> "未收到原文或譯文，請確認麥克風音量或音源。" +
             if (sharing?.phase == SharePhase.SHARING) "要讀取畫面文字，請按「翻譯畫面」。" else ""
         sharing?.phase == SharePhase.SHARING -> "請說話，或按「翻譯畫面」讀取畫面文字。"
@@ -514,6 +532,11 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         Surface(color = Color.White, shadowElevation = 3.dp) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!state.active) {
+                    if (needsBackupModel && !needsConnection) {
+                        TextButton(onClick = onSettings, enabled = !state.busy) {
+                            Text("尚無法補轉錄，點此設定文字模型")
+                        }
+                    }
                     if (backupAvailable && !needsConnection) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
@@ -532,6 +555,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                         style = MaterialTheme.typography.labelSmall, color = Color(0xFF657971))
                 }
                 if (state.current == null && choice == null) TextButton(onClick = { fullTranslation = true }) { Text("全螢幕譯文") }
+                if (offerBackup) SpeechBackupAction(state.videoSession, autoTranscribe, requestBackup)
                 if (state.active) state.backupStatus?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = Purple)
                 }
@@ -553,6 +577,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                 TranscriptPanel("譯文", state.current?.settings?.targetLanguage?.label ?: target.label, state.current, TranscriptChannel.OUTPUT,
                     Purple, displayText = outputText, size = translationSize, onSize = { translationSize = it },
                     onExpand = { fullTranslation = false }, fullScreen = true, emptyHint = emptyOutput,
+                    backupAction = if (offerBackup) ({ SpeechBackupAction(state.videoSession, autoTranscribe, requestBackup) }) else null,
                     status = when {
                         sharing?.readingText == true -> "正在翻譯畫面 · 影音傳送中"
                         sharing?.phase == SharePhase.SHARING && sharing.notice != null -> "影音傳送中 · ${sharing.notice}"
@@ -583,6 +608,22 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         text = { OutlinedTextField(speakerName, { speakerName = it.take(80) }, label = { Text("姓名或稱呼") }, singleLine = true) },
         confirmButton = { TextButton(onClick = { controller.setSpeaker(speakerName); customSpeaker = false }) { Text("套用") } },
         dismissButton = { TextButton(onClick = { customSpeaker = false }) { Text("取消") } })
+}
+
+@Composable internal fun SpeechBackupAction(video: Boolean, auto: Boolean, onClick: () -> Unit) {
+    val detail = when {
+        !video -> "切換語音服務並補送未確認的錄音。"
+        auto -> "保留影音連線，最多補回最近 8 秒。"
+        else -> "保留影音連線，按下後請再說一次。"
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("尚無語音字幕。$detail" + "OpenAI 轉錄與文字翻譯另計費。", Modifier.weight(1f),
+            style = MaterialTheme.typography.labelSmall, color = Ink)
+        OutlinedButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 12.dp)) {
+            Text("本次補轉錄")
+        }
+    }
 }
 
 /** Reserve space for incoming translations without forcing the user away from the camera or source.
@@ -648,7 +689,8 @@ private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
 
 @Composable internal fun TranscriptPanel(title: String, language: String, record: TranscriptRecord?, channel: TranscriptChannel,
     color: Color, displayText: String? = null, size: Int = 1, onSize: (Int) -> Unit = {}, onExpand: () -> Unit = {},
-    fullScreen: Boolean = false, liveHeight: Dp? = null, emptyHint: String? = null, status: String? = null, sessionAction: (@Composable () -> Unit)? = null) {
+    fullScreen: Boolean = false, liveHeight: Dp? = null, emptyHint: String? = null, status: String? = null,
+    backupAction: (@Composable () -> Unit)? = null, sessionAction: (@Composable () -> Unit)? = null) {
     val text = displayText ?: remember(record?.fragments, record?.paragraphLayouts, record?.settings, channel) { liveCaptionText(record, channel) }
     val scroll = rememberScrollState()
     LaunchedEffect(record?.id, text, scroll.maxValue) { scroll.scrollTo(if (text.isBlank()) 0 else scroll.maxValue) }
@@ -675,6 +717,7 @@ private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
             if (channel == TranscriptChannel.OUTPUT) CaptionControls(size, onSize, onExpand, fullScreen)
         }
         status?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Ink) }
+        backupAction?.invoke()
         // LazyColumn measures its items with unbounded height. Let the list scroll
         // the empty hint and only nest a scroll area when the panel has a height.
         val area = when {

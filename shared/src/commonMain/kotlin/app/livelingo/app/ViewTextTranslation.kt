@@ -15,6 +15,22 @@ internal class VideoCaptionStats {
     var nativeInput = 0
     var nativeOutput = 0
     var repaired = 0
+    // A missing stats report is different from a measured zero.
+    var audioReports = 0
+    var audioPackets = -1L
+    var audioBytes = -1L
+    var events = 0
+    var ignored = 0
+    var usageEvents = 0
+    var blankDeltas = 0
+    var backupState = "off"
+    var backupChunks = 0
+    var backupRequested = false
+    var backupEnergetic = false
+    var manualOffsetMs = 0L
+    fun transportFields() = "rtp_reports=$audioReports audio_packets=$audioPackets audio_bytes=$audioBytes " +
+        "events=$events ignored=$ignored usage_events=$usageEvents blank_deltas=$blankDeltas " +
+        "asr=$backupState asr_requested=$backupRequested pcm_chunks=$backupChunks pcm_signal=$backupEnergetic"
     fun fields(): String = "shares=$shares view_manual=$manual view_reads=$reads view_found=$recognized " +
         "view_results=$translated view_errors=$failed live_input=$nativeInput live_output=$nativeOutput speech_repairs=$repaired"
 }

@@ -25,17 +25,33 @@ class LiveVideoStreamTest {
         val calls = mutableListOf<String>()
         val usage = mutableListOf<UsageSample>()
         val notices = mutableListOf<String>()
+        val stats = VideoCaptionStats()
         suspend fun receive(onClose: () -> Unit = {}) {
             val callbacks = VideoCallbacks(
                 ready = { calls += "ready" },
                 transcript = { calls += "${it.channel}:${it.text}" },
                 usage = { usage += it },
                 notice = { notices += it },
+                stats = stats,
             )
             receiveLiveVideo(events, stop, clock, callbacks,
                 startSharing = { calls += "share"; clock.show() },
                 sendClose = { calls += "close"; onClose() })
         }
+    }
+
+    @Test fun emptyAndUnrecognizedEventsAreCountedWithoutTheirContents() = runTest {
+        val stream = Stream()
+        stream.events.send(started)
+        stream.events.send(input.replace("Hello", " "))
+        stream.events.send("""{"type":"private-label","data":"private-value"}""")
+        val job = launch { stream.receive { stream.events.trySend(closed) } }
+        runCurrent()
+        stream.stop.complete(Unit)
+        job.join()
+        val fields = stream.stats.transportFields()
+        assertContains(fields, "events=4 ignored=1 usage_events=1 blank_deltas=1")
+        assertFalse("private" in fields || "test-session" in fields)
     }
 
     @Test fun startsSharingOnceAfterReadyAndDrainsLastCaptionAfterStop() = runTest {

@@ -33,6 +33,8 @@ internal data class VideoCallbacks(
     val backupStatus: (String?) -> Unit = {},
     val translateView: (suspend (String) -> String)? = null,
     val viewCaption: suspend (TranscriptDelta) -> Unit = transcript,
+    val manualBackup: StateFlow<Boolean>? = null,
+    val onLiveSpeech: () -> Unit = {},
 )
 
 // Optional platform capability. Camera selection and projection grants never enter saved preferences.
@@ -115,6 +117,7 @@ internal suspend fun receiveLiveVideo(
     var ended = false
     suspend fun handle(raw: String) {
         val root = parseFoundryEnvelope(raw)
+        callbacks.stats.events++
         when (val event = parseFoundryEvent(root)) {
             is FoundryEvent.Ready -> if (!started && !stop.isCompleted) {
                 started = true
@@ -122,15 +125,20 @@ internal suspend fun receiveLiveVideo(
                 callbacks.ready()
                 startSharing()
             }
-            is FoundryEvent.Transcript -> if (started && event.delta.text.isNotEmpty()) callbacks.transcript(event.delta)
+            is FoundryEvent.Transcript -> {
+                if (event.delta.text.isBlank()) callbacks.stats.blankDeltas++
+                if (started && event.delta.text.isNotEmpty()) callbacks.transcript(event.delta)
+            }
             is FoundryEvent.Closed -> {
+                if (event.reason == "content") callbacks.notice("部分片段受內容篩選影響，已停止補轉錄。")
                 ended = true
                 clock.stop()
             }
             FoundryEvent.ContentFiltered -> callbacks.notice("部分片段受內容篩選影響，字幕可能不完整。")
-            FoundryEvent.Ignored -> Unit
+            FoundryEvent.Ignored -> callbacks.stats.ignored++
         }
         liveUsage(root)?.let { reported ->
+            callbacks.stats.usageEvents++
             clock.samples(reported, reported.final).forEach { callbacks.usage(it) }
             lastReported = reported.seconds
             finalUsage = reported.final
@@ -172,6 +180,7 @@ internal suspend fun LiveVideo.runCaptioned(
     val stats = callbacks.stats
     fun count(delta: TranscriptDelta) {
         if (delta.text.isNotBlank()) {
+            if (stats.nativeInput == 0 && stats.nativeOutput == 0) callbacks.onLiveSpeech()
             if (delta.channel == TranscriptChannel.INPUT) stats.nativeInput++ else stats.nativeOutput++
         }
     }

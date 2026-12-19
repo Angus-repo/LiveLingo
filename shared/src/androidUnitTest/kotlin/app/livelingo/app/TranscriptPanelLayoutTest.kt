@@ -21,6 +21,27 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w360dp-h800dp-mdpi")
 class TranscriptPanelLayoutTest {
+    @Test fun fullScreenWithBackupActionAndNoCaptionsFitsNarrowWindow() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val view = ComposeView(activity.get())
+            view.setContent {
+                MaterialTheme {
+                    TranscriptPanel("譯文", "繁體中文", null, TranscriptChannel.OUTPUT, Color.Black,
+                        displayText = "", fullScreen = true, emptyHint = "還沒有字幕。",
+                        backupAction = { SpeechBackupAction(video = true, auto = false) {} })
+                }
+            }
+            activity.get().setContentView(view)
+            view.measure(MeasureSpec.makeMeasureSpec(320, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(400, MeasureSpec.EXACTLY))
+            view.layout(0, 0, 320, 400)
+            assertEquals(400, view.height)
+        } finally {
+            activity.pause().stop().destroy()
+        }
+    }
+
     @Test fun startingCameraWithEmptySource() = measurePanels(active = true, camera = true)
 
     @Test fun startingAudioWithEmptySource() = measurePanels(active = true)

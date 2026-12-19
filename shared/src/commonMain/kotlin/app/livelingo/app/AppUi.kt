@@ -587,7 +587,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
 
 /** Reserve space for incoming translations without forcing the user away from the camera or source.
  * Very short split-screen windows scroll as a single list, with the translation first. */
-@Composable private fun ColumnScope.LiveContent(
+@Composable internal fun ColumnScope.LiveContent(
     listState: LazyListState, active: Boolean, camera: Boolean, size: Int,
     translation: @Composable (Dp) -> Unit, content: LazyListScope.(Dp) -> Unit,
 ) {
@@ -646,7 +646,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
 private val captionFontSizes = listOf(15, 18, 22, 28, 36, 48)
 private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
 
-@Composable private fun TranscriptPanel(title: String, language: String, record: TranscriptRecord?, channel: TranscriptChannel,
+@Composable internal fun TranscriptPanel(title: String, language: String, record: TranscriptRecord?, channel: TranscriptChannel,
     color: Color, displayText: String? = null, size: Int = 1, onSize: (Int) -> Unit = {}, onExpand: () -> Unit = {},
     fullScreen: Boolean = false, liveHeight: Dp? = null, emptyHint: String? = null, status: String? = null, sessionAction: (@Composable () -> Unit)? = null) {
     val text = displayText ?: remember(record?.fragments, record?.paragraphLayouts, record?.settings, channel) { liveCaptionText(record, channel) }
@@ -675,12 +675,14 @@ private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
             if (channel == TranscriptChannel.OUTPUT) CaptionControls(size, onSize, onExpand, fullScreen)
         }
         status?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Ink) }
+        // LazyColumn measures its items with unbounded height. Let the list scroll
+        // the empty hint and only nest a scroll area when the panel has a height.
         val area = when {
-            fullScreen || liveHeight != null -> Modifier.weight(1f)
+            fullScreen || liveHeight != null -> Modifier.weight(1f).verticalScroll(scroll)
             text.isBlank() -> Modifier.padding(vertical = 18.dp)
-            else -> Modifier.height(captionPanelHeights[size].dp)
+            else -> Modifier.height(captionPanelHeights[size].dp).verticalScroll(scroll)
         }
-        Box(area.fillMaxWidth().verticalScroll(scroll)) {
+        Box(area.fillMaxWidth()) {
             if (text.isBlank()) {
                 Text(emptyHint ?: "原始語音的辨識文字會保留在這裡。", color = Color(0xFF657971), style = MaterialTheme.typography.bodyMedium)
             } else {

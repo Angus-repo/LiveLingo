@@ -37,6 +37,7 @@ kotlin {
             implementation("io.ktor:ktor-client-okhttp:3.3.1")
         }
         androidUnitTest.dependencies {
+            implementation("org.robolectric:robolectric:4.16.1")
             implementation("com.squareup.okhttp3:mockwebserver:5.1.0")
             implementation("com.squareup.okhttp3:okhttp-tls:5.1.0")
         }
@@ -47,11 +48,13 @@ android {
     namespace = "app.livelingo.shared"
     compileSdk = 36
     defaultConfig { minSdk = 26 }
+    testOptions { unitTests.isIncludeAndroidResources = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 
 // Keep recovery regressions diagnosable in CI instead of leaving a silent hung coroutine test.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
     systemProperty("kotlinx.coroutines.test.default_timeout", "30s")
     testLogging { events("started", "failed", "skipped") }
 }

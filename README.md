@@ -2,6 +2,17 @@
 
 LiveLingo 使用 Kotlin Multiplatform 與 Compose Multiplatform，在 Android 和 iOS 上提供即時字幕翻譯。可連線至 Microsoft Foundry 或 OpenAI。
 
+### 0.1.32 · Android 影像翻譯
+
+1. 在「設定」選取 GPT-Live 1.2 並儲存連線設定。Foundry 也能使用對應的自訂部署名稱，請確認部署支援影像。「測試連線」只檢查語音存取權。
+2. 在「即時翻譯」選取麥克風和目標語言，再選「攝影機」或「螢幕分享」。每次開始都預設純語音。請只分享有權傳送的畫面，避免拍到帳密、通知或客戶資料。螢幕分享建議用 Android 的單一 App 選項。
+3. 開始後可切換前後鏡頭、按「翻譯畫面」或事先開啟「自動翻譯畫面文字」。預設以影像輔助口譯。模型可能漏看短暫或細小的文字，請放大畫面，保持穩定，並核對重要數字。
+4. App 內「停止分享」會停止新影像，繼續收音及翻譯。再次分享螢幕須重新授權。相機在 App 進入背景時關閉，回到前景後須手動開啟。「停止並儲存」或通知列停止按鈕可結束整個工作階段。
+
+影像模式透過 WebRTC 傳送麥克風和 H.264 影像，裝置上的逐字稿保留文字和用量，無影音檔或離線補傳。先前影像仍可能留在同一會話的上下文中。此模式不擷取裝置播放音訊。原有純語音與 Teams 字幕模式維持原有流程。使用中語音每分鐘 US$0.05，另依實際分享時間估算每分鐘 US$0.02 影像加價。文字分段等用量另計，帳單以服務商為準。
+
+[OpenAI WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc) · [Microsoft Foundry WebRTC](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/gpt-live-webrtc) · [Android WebRTC SDK](https://github.com/webrtc-sdk/android)
+
 0.1.31 新增 GPT-Live 1.2 即時語音翻譯。更新會保留原本的模型與金鑰。在「設定 → 即時語音模型」選取 **GPT-Live 1.2**，按「測試連線」確認後再按「儲存連線設定」。
 
 - OpenAI 使用 `gpt-live-1.2`。Microsoft Foundry 的同名選項適用於部署名稱也是 `gpt-live-1.2` 的資源。如果名稱不同，選「新增自訂部署… → GPT-Live」，填入實際的 1.2 部署名稱。

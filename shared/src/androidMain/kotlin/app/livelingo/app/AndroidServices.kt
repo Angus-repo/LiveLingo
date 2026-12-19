@@ -40,8 +40,10 @@ import javax.crypto.spec.GCMParameterSpec
 class AndroidSessionHost internal constructor(context: Context) {
     private val appContext = context.applicationContext
     private val mic = AndroidMicrophone(appContext)
+    private val video = AndroidLiveVideo(appContext, mic)
     private val textExporter = AndroidTextExporter(appContext)
-    val services: PlatformServices = object : PlatformServices {
+    val services: PlatformServices = object : PlatformServices, VideoPlatform {
+        override val liveVideo: LiveVideo = video
         override val diagnosticPlatform: String get() = "Android API ${Build.VERSION.SDK_INT}"
         override fun diagnosticNetwork(): String {
             val manager = appContext.getSystemService(ConnectivityManager::class.java) ?: return "unknown"
@@ -71,6 +73,7 @@ class AndroidSessionHost internal constructor(context: Context) {
 
     internal fun attach(activity: ComponentActivity) {
         mic.attach(activity)
+        video.attach(activity)
         textExporter.attach(activity)
     }
 }

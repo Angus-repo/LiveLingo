@@ -52,6 +52,7 @@ internal class AndroidMicrophone(private val appContext: Context) : Microphone, 
     private val callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var teamsCaptions: AndroidTeamsCaptions? = null
     private var preparedSource: AudioSource? = null
+    private var preparedVideo: LiveVideoSource? = null
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var statusCallback: ((AudioInputStatus) -> Unit)? = null
@@ -120,25 +121,28 @@ internal class AndroidMicrophone(private val appContext: Context) : Microphone, 
     }
 
     private fun hasRecordPermission() = ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private fun hasCameraPermission() = ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     private fun requireVisible() {
         if (activityRef?.get()?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != true)
             throw AudioCaptureFailure("請在 App 畫面中開始翻譯，之後即可切到背景。")
     }
 
-    private suspend fun permitted(): Boolean {
-        if (hasRecordPermission()) return true
+    private suspend fun permitted(camera: Boolean = false): Boolean {
+        if (hasRecordPermission() && (!camera || hasCameraPermission())) return true
         requireVisible()
-        if (permissionPending) throw AudioCaptureFailure("請先完成或關閉上一個錄音授權視窗，再開始翻譯。")
+        if (permissionPending) throw AudioCaptureFailure("請先完成或關閉上一個授權視窗，再開始翻譯。")
         val launcher = permissionLauncher ?: throw AudioCaptureFailure("請重新開啟 App 後授予錄音權限。")
         return suspendCancellableCoroutine { continuation ->
             permissionContinuation = continuation
             permissionPending = true
             continuation.invokeOnCancellation { if (permissionContinuation === continuation) permissionContinuation = null }
             try {
-                launcher.launch(if (Build.VERSION.SDK_INT >= 33)
-                    arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
-                else arrayOf(Manifest.permission.RECORD_AUDIO))
+                launcher.launch(buildList {
+                    if (!hasRecordPermission()) add(Manifest.permission.RECORD_AUDIO)
+                    if (camera && !hasCameraPermission()) add(Manifest.permission.CAMERA)
+                    if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+                }.toTypedArray())
             } catch (failure: Exception) {
                 permissionPending = false
                 permissionContinuation = null
@@ -147,12 +151,12 @@ internal class AndroidMicrophone(private val appContext: Context) : Microphone, 
         }
     }
 
-    private suspend fun requestProjectionConsent(manager: MediaProjectionManager, captions: Boolean): Intent? {
+    private suspend fun requestProjectionConsent(manager: MediaProjectionManager, allowSingleApp: Boolean): Intent? {
         requireVisible()
-        if (projectionPending) throw AudioCaptureFailure("請先完成或關閉上一個音訊擷取授權視窗，再開始翻譯。")
-        val launcher = projectionLauncher ?: throw AudioCaptureFailure("請重新開啟 App 後授予音訊擷取權限。")
-        // Playback keeps the original audio-only grant. Captions ask the user to select the Teams app.
-        val intent = if (Build.VERSION.SDK_INT >= 34 && !captions)
+        if (projectionPending) throw AudioCaptureFailure("請先完成或關閉上一個擷取授權視窗，再開始翻譯。")
+        val launcher = projectionLauncher ?: throw AudioCaptureFailure("請重新開啟 App 後授予擷取權限。")
+        // Only audio-only playback requires the full-display picker.
+        val intent = if (Build.VERSION.SDK_INT >= 34 && !allowSingleApp)
             manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
         else manager.createScreenCaptureIntent()
         return suspendCancellableCoroutine { continuation ->
@@ -168,9 +172,52 @@ internal class AndroidMicrophone(private val appContext: Context) : Microphone, 
         }
     }
 
+    /** WebRTC owns the microphone and consumes each screen consent exactly once. */
+    suspend fun prepareVideo(source: LiveVideoSource): Intent? = withContext(Dispatchers.Main.immediate) {
+        require(source == LiveVideoSource.CAMERA || source == LiveVideoSource.SCREEN)
+        check(recording == null && preparedSource == null && preparedVideo == null)
+        val camera = source == LiveVideoSource.CAMERA
+        requireVisible()
+        if (!permitted(camera)) throw AudioCaptureFailure("影像翻譯需要麥克風權限，請允許錄音後再試。")
+        if (camera && !hasCameraPermission()) throw AudioCaptureFailure("未取得相機權限，請允許相機存取後再試。")
+        ensureActive()
+        requireVisible()
+        // Start while-in-use services while visible. Only add mediaProjection after the user
+        // consents, since the system picker may bring the app being shared to the foreground.
+        val ready = AndroidTranslationForegroundService.requestStart(appContext, AudioSource.MICROPHONE, camera)
+        preparedVideo = source
+        try {
+            withTimeout(5_000) { ready.await() }
+            ensureActive()
+            if (preparedVideo != source || !AndroidTranslationForegroundService.isActive) throw CancellationException()
+            if (camera) null else {
+                val consent = renewScreenConsent()
+                ensureActive()
+                AndroidTranslationForegroundService.enableScreenSharing(ready)
+                consent
+            }
+        } catch (failure: Exception) {
+            preparedVideo = null
+            AndroidTranslationForegroundService.requestStop(appContext)
+            throw failure
+        }
+    }
+
+    suspend fun renewScreenConsent(): Intent = withContext(Dispatchers.Main.immediate) {
+        if (preparedVideo != LiveVideoSource.SCREEN || !AndroidTranslationForegroundService.isActive)
+            throw AudioCaptureFailure("畫面分享尚未啟動，請重新開始翻譯。")
+        val manager = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val consent = requestProjectionConsent(manager, allowSingleApp = true)
+            ?: throw AudioCaptureFailure("已取消畫面分享，未擷取螢幕內容。")
+        ensureActive()
+        if (preparedVideo != LiveVideoSource.SCREEN || !AndroidTranslationForegroundService.isActive)
+            throw AudioCaptureFailure("畫面分享已結束，請重新開始翻譯。")
+        consent
+    }
+
     override suspend fun prepareSource(source: AudioSource, onStatus: (AudioInputStatus) -> Unit, onError: (String) -> Unit): Unit = withContext(Dispatchers.Main.immediate) {
         unavailableReason(source)?.let { throw AudioCaptureFailure(it) }
-        check(recording == null && preparedSource == null)
+        check(recording == null && preparedSource == null && preparedVideo == null)
         statusCallback = onStatus
         interruptionCallback = onError
         val captions = source == AudioSource.TEAMS_CAPTIONS
@@ -313,6 +360,7 @@ internal class AndroidMicrophone(private val appContext: Context) : Microphone, 
         projectionCallback = null
         runCatching { grant?.stop() }
         preparedSource = null
+        preparedVideo = null
         statusCallback = null
         interruptionCallback = null
     }

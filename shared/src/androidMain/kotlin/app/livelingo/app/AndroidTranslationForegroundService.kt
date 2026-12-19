@@ -14,10 +14,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.livelingo.core.AudioSource
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * Explicitly user-started microphone OR media-projection foreground service.
+ * User-started foreground service for the currently selected audio and optional video inputs.
  *
  * The AppController, websocket, and AudioRecord are process-owned by AndroidSessionRegistry.
  * This service provides Android's required foreground execution contract and a Stop action.
@@ -39,7 +40,9 @@ class AndroidTranslationForegroundService : Service() {
                 try {
                     val source = AudioSource.entries.find { it.name == intent.getStringExtra(EXTRA_SOURCE) }
                         ?: throw IllegalArgumentException("Missing audio source")
-                    promote(source)
+                    val camera = intent.getBooleanExtra(EXTRA_CAMERA, false)
+                    promote(source, if (camera) LiveVideoSource.CAMERA else null)
+                    activeService = WeakReference(this)
                     isActive = true
                     pendingStart?.complete(Unit)
                 } catch (failure: Exception) {
@@ -56,7 +59,7 @@ class AndroidTranslationForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun promote(source: AudioSource) {
+    private fun promote(source: AudioSource, video: LiveVideoSource?) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "LiveLingo 即時翻譯", NotificationManager.IMPORTANCE_LOW).apply {
@@ -78,7 +81,13 @@ class AndroidTranslationForegroundService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("LiveLingo 正在進行即時翻譯")
-            .setContentText(if (source == AudioSource.TEAMS_CAPTIONS) "正在讀取選取的字幕範圍，可隨時停止" else if (source.isPlayback) "音源：${source.label}；鎖定螢幕可能停止擷取" else "音源：麥克風；可切換 App 或鎖定螢幕")
+            .setContentText(when {
+                video == LiveVideoSource.CAMERA -> "麥克風與相機翻譯模式，可隨時停止"
+                video == LiveVideoSource.SCREEN -> "麥克風與螢幕分享模式，鎖定螢幕可能中斷分享"
+                source == AudioSource.TEAMS_CAPTIONS -> "正在讀取選取的字幕範圍，可隨時停止"
+                source.isPlayback -> "音源：${source.label}；鎖定螢幕可能停止擷取"
+                else -> "音源：麥克風；可切換 App 或鎖定螢幕"
+            })
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -87,11 +96,12 @@ class AndroidTranslationForegroundService : Service() {
             .build()
         ServiceCompat.startForeground(
             this, NOTIFICATION_ID, notification,
-            audioForegroundServiceType(source, Build.VERSION.SDK_INT)
+            audioForegroundServiceType(source, Build.VERSION.SDK_INT, video)
         )
     }
 
     override fun onDestroy() {
+        if (activeService?.get() === this) activeService = null
         // An old stop/start command must not cancel a newer recording request.
         if (runningRequest != latestRequest && !requestedStop) {
             super.onDestroy()
@@ -114,6 +124,7 @@ class AndroidTranslationForegroundService : Service() {
         private const val CHANNEL_ID = "livelingo_background_translation"
         private const val NOTIFICATION_ID = 9014
         private const val EXTRA_SOURCE = "audio_source"
+        private const val EXTRA_CAMERA = "camera"
         private const val EXTRA_REQUEST = "start_request"
         @Volatile private var latestRequest = 0L
 
@@ -121,9 +132,10 @@ class AndroidTranslationForegroundService : Service() {
             private set
         @Volatile private var requestedStop = false
         @Volatile private var pendingStart: CompletableDeferred<Unit>? = null
+        private var activeService: WeakReference<AndroidTranslationForegroundService>? = null
 
         /** Must be called while the Activity is visible (Android 14+ microphone permission). */
-        fun requestStart(context: Context, source: AudioSource): CompletableDeferred<Unit> {
+        fun requestStart(context: Context, source: AudioSource, camera: Boolean = false): CompletableDeferred<Unit> {
             val waiter = CompletableDeferred<Unit>()
             val request = ++latestRequest
             isActive = false
@@ -133,12 +145,22 @@ class AndroidTranslationForegroundService : Service() {
                 ContextCompat.startForegroundService(
                     context,
                     Intent(context, AndroidTranslationForegroundService::class.java).setAction(ACTION_START)
+                        .putExtra(EXTRA_CAMERA, camera)
                         .putExtra(EXTRA_SOURCE, source.name).putExtra(EXTRA_REQUEST, request)
                 )
             } catch (failure: Exception) {
                 waiter.completeExceptionally(failure)
             }
             return waiter
+        }
+
+        // Called on main after consent. Selecting another app may have hidden LiveLingo,
+        // so add projection to the existing mic service instead of starting a new one.
+        internal fun enableScreenSharing(request: CompletableDeferred<Unit>) {
+            val service = activeService?.get()
+            if (service == null || !isActive || requestedStop || pendingStart !== request || service.runningRequest != latestRequest)
+                throw AudioCaptureFailure("翻譯服務已停止，請重新開始畫面分享。")
+            service.promote(AudioSource.MICROPHONE, LiveVideoSource.SCREEN)
         }
 
         fun requestStop(context: Context) {
@@ -153,7 +175,17 @@ class AndroidTranslationForegroundService : Service() {
     }
 }
 
-internal fun audioForegroundServiceType(source: AudioSource, sdk: Int): Int = when {
+internal fun audioForegroundServiceType(source: AudioSource, sdk: Int, video: LiveVideoSource? = null): Int = when {
+    video != null -> {
+        require(source == AudioSource.MICROPHONE)
+        val mic = if (sdk >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+        val visual = when (video) {
+            LiveVideoSource.CAMERA -> if (sdk >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0
+            LiveVideoSource.SCREEN -> if (sdk >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
+            else -> throw IllegalArgumentException("Unsupported video source")
+        }
+        mic or visual
+    }
     source == AudioSource.TEAMS_CAPTIONS -> {
         require(sdk >= 34)
         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION

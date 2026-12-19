@@ -154,9 +154,16 @@ internal fun CostScreen(state: AppState, controller: AppController, services: Pl
                             HorizontalDivider()
                             Text(kind.label, fontWeight = FontWeight.SemiBold)
                             Text(costLabel(samples.fold(CostTotal(0.0)) { sum, sample -> sum + sample.cost(meeting.rates) }))
-                            if (kind == UsageKind.VOICE || kind == UsageKind.SOURCE)
+                            if (kind == UsageKind.VOICE || kind == UsageKind.SOURCE || kind == UsageKind.VIDEO)
                                 Text("${(samples.sumOf { it.seconds } * 10).roundToInt() / 10.0} 秒 · ${if (samples.any { it.estimated }) "依本機傳送／連線時間估算" else "服務回報"}")
                             else Text("輸入 ${samples.sumOf { it.inputTokens }} · 快取 ${samples.sumOf { it.cachedTokens }} · 輸出 ${samples.sumOf { it.outputTokens }} token")
+                            if (kind == UsageKind.VIDEO) {
+                                val voice = meeting.rates.voicePerMinute
+                                val extra = meeting.rates.videoPerMinute
+                                Text(if (extra != null) "僅在分享期間加收 $extra USD／分。"
+                                    else "影像加價尚未設定，可修訂本場費率。", style = MaterialTheme.typography.bodySmall)
+                                if (voice != null && extra != null) Text("含語音合計 ${usd(voice + extra)}／分", style = MaterialTheme.typography.bodySmall)
+                            }
                             if (samples.any { !it.known }) Text("有請求尚未取得用量，未納入金額。", color = CostAmber)
                         }
                     }
@@ -169,6 +176,9 @@ internal fun CostScreen(state: AppState, controller: AppController, services: Pl
             dismissButton = { TextButton(enabled = !state.busy && state.storageAvailable, onClick = { editMeeting = meeting; editRates = true; selectedMeeting = null }) { Text("修訂本場費率") } })
     } }
     if (editRates) CostRatesDialog(editMeeting?.rates ?: controller.costRates(), editMeeting?.title,
+        showVideoRate = editMeeting?.let { m -> m.samples.any { it.kind == UsageKind.VIDEO } }
+            ?: state.preferences.connection().let { it.speechModel == SpeechModel.GPT_LIVE &&
+                (it.deployment == GPT_LIVE_12_ID || it.provider == ModelProvider.FOUNDRY) },
         modelLabel = editMeeting?.let { "${it.provider.label} · ${it.speechModel}\n${it.textModel}" }
             ?: state.preferences.connection().let { "${it.provider.label} · ${it.deployment}\n${it.textDeployment}" },
         onDismiss = { editRates = false }, onSave = { rates -> if (controller.saveCostRates(rates, editMeeting?.id)) editRates = false })
@@ -208,8 +218,8 @@ private fun CostLineChart(buckets: List<CostBucket>, period: CostPeriod) {
 }
 
 @Composable
-private fun CostRatesDialog(rates: CostRates, meetingTitle: String?, modelLabel: String, onDismiss: () -> Unit, onSave: (CostRates) -> Unit) {
-    val initial = listOf(rates.voicePerMinute, rates.sourcePerMinute, rates.inputPerMillion, rates.cachedPerMillion, rates.outputPerMillion)
+private fun CostRatesDialog(rates: CostRates, meetingTitle: String?, showVideoRate: Boolean, modelLabel: String, onDismiss: () -> Unit, onSave: (CostRates) -> Unit) {
+    val initial = listOf(rates.voicePerMinute, rates.videoPerMinute, rates.sourcePerMinute, rates.inputPerMillion, rates.cachedPerMillion, rates.outputPerMillion)
     var fields by remember(rates) { mutableStateOf(initial.map { it?.toString().orEmpty() }) }
     val valid = fields.all { it.isBlank() || it.toDoubleOrNull()?.let { value -> value.isFinite() && value in 0.0..1_000_000.0 } == true }
     AlertDialog(onDismissRequest = onDismiss, title = { Text(if (meetingTitle == null) "設定計價費率" else "修訂本場費率") }, text = {
@@ -217,14 +227,18 @@ private fun CostRatesDialog(rates: CostRates, meetingTitle: String?, modelLabel:
             Text(if (meetingTitle == null) "套用目前服務、資源與模型組合，只影響之後開始的會議。" else "套用「$meetingTitle」並重新計算本場費用，不改動其他會議。")
             Text(modelLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
             Text("美元 USD；空白表示未知，不視為免費。快取空白時按一般輸入價估算。", style = MaterialTheme.typography.bodySmall)
-            listOf("語音／每分鐘", "原文轉錄／每分鐘", "文字輸入／百萬 token", "快取輸入／百萬 token", "文字輸出／百萬 token").forEachIndexed { index, label ->
+            val labels = listOf("語音／每分鐘", "影像分享加價／每分鐘", "原文轉錄／每分鐘", "文字輸入／百萬 token", "快取輸入／百萬 token", "文字輸出／百萬 token")
+            labels.forEachIndexed { index, label ->
+                if (index == 1 && !showVideoRate) return@forEachIndexed
                 OutlinedTextField(value = fields[index], onValueChange = { text -> fields = fields.toMutableList().also { it[index] = text.trim() } },
                     label = { Text(label) }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                if (index == 1) Text("只填影像加價。若語音每分鐘 US$0.05，含影像共 US$0.07，請填 0.02。", style = MaterialTheme.typography.bodySmall)
             }
             if (!valid) Text("請填寫有效且非負的費率。", color = MaterialTheme.colorScheme.error)
         }
     }, confirmButton = { TextButton(enabled = valid, onClick = {
         val values = fields.map { it.toDoubleOrNull() }
-        onSave(rates.copy(voicePerMinute = values[0], sourcePerMinute = values[1], inputPerMillion = values[2], cachedPerMillion = values[3], outputPerMillion = values[4]))
+        onSave(rates.copy(voicePerMinute = values[0], videoPerMinute = values[1], sourcePerMinute = values[2],
+            inputPerMillion = values[3], cachedPerMillion = values[4], outputPerMillion = values[5]))
     }) { Text("儲存") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }

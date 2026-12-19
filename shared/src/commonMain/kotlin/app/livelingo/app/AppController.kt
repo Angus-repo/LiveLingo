@@ -40,6 +40,7 @@ data class AppState(
     val captionHint: String? = null,
     val pendingAudioIds: Set<String> = emptySet(),
     val replayingSavedAudio: Boolean = false,
+    val videoSession: Boolean = false,
 ) {
     val active: Boolean get() = phase in setOf(ConnectionPhase.CONNECTING, ConnectionPhase.LISTENING, ConnectionPhase.RECONNECTING, ConnectionPhase.STOPPING)
     val busy: Boolean get() = active || connectionTesting
@@ -52,6 +53,7 @@ class AppController(
     private var paragraphFormatter: ParagraphFormatter? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    internal val video = (services as? VideoPlatform)?.liveVideo
     private val repository = AppRepository(services.storage)
     private val diagnostics = SessionDiagnostics(services)
     private val mutable = MutableStateFlow(AppState())
@@ -330,7 +332,10 @@ class AppController(
 
     fun setSpeaker(label: String) { mutable.value = mutable.value.copy(speaker = label.trim().take(80).ifEmpty { "未標記" }) }
 
-    fun start() {
+    fun start() = startSession(null)
+    internal fun startVideo(request: LiveVideoRequest) = startSession(request)
+
+    private fun startSession(videoRequest: LiveVideoRequest?) {
         val snapshot = mutable.value
         if (snapshot.busy || sessionJob?.isActive == true || !snapshot.storageAvailable) return
         if (!snapshot.transcriptSaved) { inform("目前逐字稿尚未完整儲存，請先匯出並確認儲存空間，再重新開啟 App。"); return }
@@ -338,6 +343,10 @@ class AppController(
         val connection = snapshot.preferences.connection()
         connection.validationError()?.let { inform("請先到「設定」完成 ${connection.provider.label} 連線。$it"); return }
         if (apiKey.isBlank()) { inform("請先到「設定」儲存 ${connection.provider.label} API key。"); return }
+        if (videoRequest != null && (video == null || !connection.supportsVideo() || snapshot.preferences.audioSource != AudioSource.MICROPHONE)) {
+            inform("請選擇 GPT-Live 1.2 和麥克風，再開始影像翻譯。")
+            return
+        }
         val sessionApiKey = apiKey
         val captions = snapshot.preferences.audioSource == AudioSource.TEAMS_CAPTIONS
         val realtimeAudio = !captions && connection.speechModel == SpeechModel.REALTIME_TRANSLATE
@@ -355,14 +364,15 @@ class AppController(
         }
         val now = services.currentTimeMillis()
         val id = services.uniqueId()
-        val title = "${settings.sourceLanguage.label} → ${settings.targetLanguage.label}"
+        val title = (videoRequest?.let { "${it.source.label} · " } ?: "") + "${settings.sourceLanguage.label} → ${settings.targetLanguage.label}"
         val rates = snapshot.preferences.costRateOverrides[connection.costRateKey()] ?: connection.defaultCostRates()
         val record = TranscriptRecord(id, title, now, settings, usage = MeetingUsage(id, title, now,
             connection.provider, if (captions) "Teams 字幕" else connection.deployment, connection.textDeployment, rates),
             captionConnection = connection.takeIf { captions })
         try { repository.saveTranscript(record) }
         catch (_: Exception) { inform("無法建立逐字稿，尚未開始收音。請確認儲存空間。"); return }
-        launchSession(record, connection, sessionApiKey, snapshot.preferences.paragraphModel().takeIf { !captions && snapshot.preferences.aiParagraphs }.orEmpty())
+        launchSession(record, connection, sessionApiKey, snapshot.preferences.paragraphModel().takeIf { !captions && snapshot.preferences.aiParagraphs }.orEmpty(),
+            videoRequest = videoRequest)
     }
 
     fun resumeCaptions(id: String) {
@@ -407,12 +417,13 @@ class AppController(
     }
 
     private fun launchSession(record: TranscriptRecord, connection: FoundryConnection, sessionApiKey: String,
-                              paragraphModel: String, replayOnly: Boolean = false, textOnly: Boolean = false) {
+                              paragraphModel: String, replayOnly: Boolean = false, textOnly: Boolean = false,
+                              videoRequest: LiveVideoRequest? = null) {
         val snapshot = mutable.value
         val settings = record.settings
         val captions = settings.audioSource == AudioSource.TEAMS_CAPTIONS
         val transcriptAttemptId = services.uniqueId()
-        val mode = when { textOnly -> "text_recovery"; replayOnly -> "audio_recovery"; captions -> "captions"; else -> "live" }
+        val mode = when { videoRequest != null -> "video_${videoRequest.source.name}"; textOnly -> "text_recovery"; replayOnly -> "audio_recovery"; captions -> "captions"; else -> "live" }
         val config = "app=$APP_VERSION meeting_ms=${record.createdAtMs} mode=$mode provider=${connection.provider} " +
             "speech=${connection.speechModel} text=${connection.textModelKind} input=${settings.audioSource} " +
             "source=${settings.sourceLanguage} target=${settings.targetLanguage}"
@@ -429,7 +440,7 @@ class AppController(
             captionHint = null,
             paragraphStatus = if (captions) null else if (paragraphModel.isBlank()) "基本分段；AI 語意分段可至設定指定文字模型。" else "AI 語意分段：等待可分段內容",
             audioInputStatus = AudioInputStatus(), streamNotice = null, sessionIssue = null, recoveryStatus = null,
-            replayingSavedAudio = replayOnly, pendingInWindow = 0, translationDrafts = emptyMap())
+            replayingSavedAudio = replayOnly, videoSession = videoRequest != null, pendingInWindow = 0, translationDrafts = emptyMap())
         sessionJob = scope.launch {
             var listeningStarted = false
             var stage = "prepare_input"
@@ -441,7 +452,41 @@ class AppController(
                     "audio_committed_ms=${audioState.confirmedBytes / 48} pending_chunks=${audioState.pendingChunks} replay_blocked=${audioState.blocked}"
                 diagnostics.event(event, "meeting_ms=${record.createdAtMs} stage=$stage phase=${mutable.value.phase} attempt=$attempt$counters $extra")
             }
+            fun startParagraphs() {
+                if (paragraphModel.isNotBlank() && paragraphJob == null) paragraphJob = scope.launch {
+                    while (isActive && mutable.value.current?.id == record.id && mutable.value.active) {
+                        delay(8_000)
+                        formatParagraphs(record.id, connection, sessionApiKey, paragraphModel)
+                    }
+                }
+            }
             try {
+                if (videoRequest != null) {
+                    // WebRTC owns both media tracks. Never run AudioRecord or the replay journal in parallel.
+                    stage = "webrtc_connect"
+                    checkNotNull(video).run(videoRequest, connection, sessionApiKey, settings, VideoCallbacks(
+                        ready = {
+                            ensureActive()
+                            if (mutable.value.phase != ConnectionPhase.CONNECTING) throw CancellationException()
+                            stage = "webrtc_stream"
+                            listeningStarted = true
+                            mutable.value = mutable.value.copy(phase = ConnectionPhase.LISTENING)
+                            trace("ready")
+                            startParagraphs()
+                        },
+                        transcript = { delta ->
+                            val label = mutable.value.speaker.takeIf { it != "未標記" && delta.channel == TranscriptChannel.INPUT }
+                            appendCaption(record.id, TranscriptFragment(services.uniqueId(), delta.channel, delta.startMs,
+                                delta.endMs, delta.text, label), rawDelta = true)
+                        },
+                        usage = { recordUsage(record.id, it) },
+                        notice = { message ->
+                            mutable.value.current?.let { replaceRecord(it.copy(contentFilterCount = it.contentFilterCount + 1)) }
+                            mutable.value = mutable.value.copy(streamNotice = message, transcriptSaved = false)
+                        },
+                    ))
+                    return@launch
+                }
                 // Android must create its microphone foreground service while Activity is visible,
                 // not after the potentially slow Foundry handshake.
                 try {
@@ -548,12 +593,7 @@ class AppController(
                         listeningStarted = true
                         stage = "stream"
                         trace("ready")
-                        if (paragraphModel.isNotBlank() && paragraphJob == null) paragraphJob = scope.launch {
-                            while (isActive && mutable.value.current?.id == record.id && mutable.value.active) {
-                                delay(8_000)
-                                formatParagraphs(record.id, connection, sessionApiKey, paragraphModel)
-                            }
-                        }
+                        startParagraphs()
                     },
                     onSnapshot = { segment, attempt, events, checkpoint, publish ->
                         val complete = checkpoint != null
@@ -706,7 +746,7 @@ class AppController(
                     audioInputStatus = AudioInputStatus(),
                     pendingAudioIds = mutable.value.history.filter { runCatching { hasPendingAudio(it.id) }.getOrDefault(true) }.map { it.id }.toSet(),
                     recoveryStatus = null, captionHint = null, pendingInWindow = 0,
-                    replayingSavedAudio = false,
+                    replayingSavedAudio = false, videoSession = false,
                 )
                 val endState = mutable.value
                 trace("session_end", "transcript_saved=${endState.transcriptSaved} pending_text=${endState.current?.pendingCaptions()?.size ?: 0} " +
@@ -718,9 +758,11 @@ class AppController(
         }
     }
 
-    private suspend fun appendCaption(id: String, fragment: TranscriptFragment, completedPendingId: String? = null) {
+    private suspend fun appendCaption(id: String, fragment: TranscriptFragment, completedPendingId: String? = null,
+                                      rawDelta: Boolean = false) {
         val record = mutable.value.current?.takeIf { it.id == id } ?: throw TranslationFailure("逐字稿已變更。")
-        val formatted = if (record.settings.audioSource == AudioSource.TEAMS_CAPTIONS) {
+        val formatted = if (rawDelta) fragment
+        else if (record.settings.audioSource == AudioSource.TEAMS_CAPTIONS) {
             fragment.copy(text = fragment.text.trim() + "\n")
         } else {
             val output = record.fragments.filter { it.channel == TranscriptChannel.OUTPUT }.sortedBy { it.startMs }
@@ -847,6 +889,7 @@ class AppController(
 
     fun stop() {
         if (mutable.value.active) diagnostics.event("stop_requested", "phase=${mutable.value.phase}")
+        if (mutable.value.videoSession) video?.stop()
         when (mutable.value.phase) {
             ConnectionPhase.CONNECTING, ConnectionPhase.RECONNECTING -> {
                 mutable.value = mutable.value.copy(phase = ConnectionPhase.STOPPING)
@@ -936,6 +979,7 @@ class AppController(
     }
 
     fun dispose() {
+        if (mutable.value.videoSession) video?.stop()
         runCatching { services.microphone.stop() }
         runCatching { services.microphone.releaseSession() }
         audio?.close()
@@ -975,7 +1019,13 @@ private fun connectionReport(connection: FoundryConnection, diagnostic: FoundryD
             appendLine("WebSocket 關閉碼：${safeWebSocketCloseCode(diagnostic.webSocketCloseCode)?.toString() ?: "未取得"}")
             appendLine("工作階段結束原因：${safeSessionCloseReason(diagnostic.sessionCloseReason) ?: "未收到可辨識的結束原因"}")
         }
-        appendLine("認證方式：${if (connection.provider == ModelProvider.OPENAI) "Authorization: Bearer" else "api-key 標頭"}")
+        val rtc = diagnostic.stage.startsWith("WebRTC")
+        val authentication = when {
+            connection.provider == ModelProvider.OPENAI -> "Authorization: Bearer"
+            rtc -> "Foundry 資源金鑰（Bearer，HTTP 401 時嘗試 api-key）"
+            else -> "api-key 標頭"
+        }
+        appendLine("認證方式：$authentication")
         val safePath = when (connection.speechModel) {
             SpeechModel.GPT_LIVE -> "/live/sessions"
             SpeechModel.REALTIME_TRANSLATE -> "/realtime/translations"
@@ -983,7 +1033,7 @@ private fun connectionReport(connection: FoundryConnection, diagnostic: FoundryD
             SpeechModel.MAI_TRANSCRIBE -> "/realtime?intent=transcription"
         }
         val basePath = if (connection.speechModel == SpeechModel.MAI_TRANSCRIBE) "/mai/v1" else if (connection.provider == ModelProvider.OPENAI) "/v1" else "/openai/v1"
-        appendLine("資源：wss://${if (connection.provider == ModelProvider.OPENAI) "api.openai.com" else endpointFamily}$basePath$safePath")
+        appendLine("資源：${if (rtc) "https" else "wss"}://${if (connection.provider == ModelProvider.OPENAI) "api.openai.com" else endpointFamily}$basePath$safePath")
         val preset = speechPreset(connection.deployment.trim(), connection.provider)?.takeIf { it.kind == connection.speechModel }
         appendLine("語音模型類型：${preset?.label ?: connection.speechModel.protocolLabel}")
         val knownModel = preset?.modelId?.takeIf { connection.provider == ModelProvider.OPENAI }

@@ -9,7 +9,7 @@ import kotlin.time.Instant
 
 @Serializable
 enum class UsageKind(val label: String) {
-    VOICE("語音服務"), SOURCE("原文轉錄"), TRANSLATION("文字翻譯"), FORMATTING("AI 標點與分段"), BACKEND("其他後端用量")
+    VOICE("語音服務"), VIDEO("影像分享加價"), SOURCE("原文轉錄"), TRANSLATION("文字翻譯"), FORMATTING("AI 標點與分段"), BACKEND("其他後端用量")
 }
 
 /** A stable key identifies a request or a cumulative stream. Updates REPLACE, never add snapshots. */
@@ -35,8 +35,10 @@ data class CostRates(
     val outputPerMillion: Double? = null,
     val note: String = "公開參考價；實際費用以服務帳單為準",
     val checkedDate: String = PRICE_CHECKED_DATE,
+    /** Increment over the voice rate, applied only while a camera or screen track is shared. */
+    val videoPerMinute: Double? = null,
 ) {
-    fun valid(): Boolean = listOf(voicePerMinute, sourcePerMinute, inputPerMillion, cachedPerMillion, outputPerMillion)
+    fun valid(): Boolean = listOf(voicePerMinute, videoPerMinute, sourcePerMinute, inputPerMillion, cachedPerMillion, outputPerMillion)
         .all { it == null || (it.isFinite() && it in 0.0..1_000_000.0) }
 }
 
@@ -62,7 +64,8 @@ fun FoundryConnection.defaultCostRates(): CostRates {
         prices.getOrNull(0), prices.getOrNull(1), prices.getOrNull(2),
         if (provider == ModelProvider.FOUNDRY) "Foundry Global Standard 參考價；未確認費率請填寫。快取費率空白時按一般輸入估算。"
         else "OpenAI Standard 短上下文參考價；未含區域加價及特殊快取寫入費用。",
-        checkedDate = priceCheckedDates())
+        checkedDate = priceCheckedDates(),
+        videoPerMinute = if (speechModel == SpeechModel.GPT_LIVE && deployment == GPT_LIVE_12_ID) 0.02 else null)
 }
 
 fun FoundryConnection.costRateKey(): String = listOf(provider.name, apiBaseUrl(), speechModel.name,
@@ -105,6 +108,7 @@ fun UsageSample.cost(rates: CostRates): CostTotal {
     }
     when (kind) {
         UsageKind.VOICE -> add(seconds, rates.voicePerMinute, 60.0)
+        UsageKind.VIDEO -> add(seconds, rates.videoPerMinute, 60.0)
         UsageKind.SOURCE -> add(seconds, rates.sourcePerMinute, 60.0)
         else -> {
             add((inputTokens - cachedTokens).toDouble(), rates.inputPerMillion, 1_000_000.0)

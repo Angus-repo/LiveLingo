@@ -62,7 +62,7 @@ internal class SessionDiagnostics(private val services: PlatformServices) {
                 FoundryStages.COMPLETE -> "complete"
                 "文字翻譯" -> "text_translation"
                 "連線測試" -> "probe"
-                else -> "other"
+                else -> if (d.stage.startsWith("WebRTC")) "webrtc" else "other"
             }
             add("service_stage=$stage")
             val code = d.code.takeIf { it in categories || it.matches(Regex("HTTP_[1-5][0-9]{2}")) } ?: "OTHER"
@@ -78,7 +78,7 @@ internal class SessionDiagnostics(private val services: PlatformServices) {
     }.joinToString(" ")
 
     private companion object {
-        val categories = setOf("OK", "UNKNOWN", "PROTOCOL", "CONTENT_FILTER", "DISCONNECTED_AFTER_FILTER",
+        val categories = setOf("OK", "UNKNOWN", "PROTOCOL", "INVALID_OFFER", "INVALID_ANSWER", "INVALID_RESPONSE", "NETWORK", "CONTENT_FILTER", "DISCONNECTED_AFTER_FILTER",
             "PROBE_TIMEOUT", "TIMEOUT", "PROVIDER_ERROR", "CONNECTION_CLOSED", "SESSION_EXPIRED",
             "SESSION_CLOSED", "SESSION_FAILURE", "TARGET_LANGUAGE_MISMATCH", "DNS", "TLS", "CONNECT",
             "NETWORK_UNKNOWN", "CLIENT_CONFIGURATION")

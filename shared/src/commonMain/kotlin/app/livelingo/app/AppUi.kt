@@ -62,6 +62,8 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         onDispose { if (retainedController == null) controller.dispose() }
     }
     val state by controller.state.collectAsState()
+    val video = controller.video
+    val sharing = video?.status?.collectAsState()?.value
     var page by remember { mutableStateOf(Page.LIVE) }
     val clipboard = LocalClipboardManager.current
     var copiedReport by remember(state.lastConnectionReport) { mutableStateOf(false) }
@@ -91,6 +93,17 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text("v$APP_VERSION", style = MaterialTheme.typography.labelSmall, color = Color(0xFF657971))
                             StatusPill(state.phase, state.connectionTesting, state.audioInputStatus.silencedBySystem, state.replayingSavedAudio, state.current?.settings?.audioSource == AudioSource.TEAMS_CAPTIONS)
+                        }
+                    }
+                    if (video != null && sharing?.source != null &&
+                        sharing.phase in setOf(SharePhase.STARTING, SharePhase.SHARING)) {
+                        Surface(color = Color(0xFFFFECE7), modifier = Modifier.fillMaxWidth()) {
+                            Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                                val tag = if (sharing.phase == SharePhase.SHARING) "分享中" else "準備中"
+                                Text("● ${sharing.source.label}$tag", color = Color(0xFF923E2C),
+                                    style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                                TextButton(onClick = video::pauseSharing) { Text("停止分享") }
+                            }
                         }
                     }
                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
@@ -208,6 +221,13 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
     val target = state.preferences.target
     val knowledge = state.knowledge.find { it.id == state.preferences.knowledgeId }
     val audioSource = state.preferences.audioSource
+    val video = controller.video
+    val sharing = video?.status?.collectAsState()?.value
+    val connection = state.preferences.connection()
+    val videoAvailable = video != null && connection.supportsVideo() && audioSource == AudioSource.MICROPHONE
+    var selectedVideo by remember(connection, audioSource, state.current?.id) { mutableStateOf<LiveVideoSource?>(null) }
+    var translateVisibleText by remember(selectedVideo) { mutableStateOf(false) }
+    val choice = selectedVideo?.takeIf { videoAvailable }
     val captions = audioSource == AudioSource.TEAMS_CAPTIONS
     val realtimeAudio = !captions && state.preferences.connection().speechModel == SpeechModel.REALTIME_TRANSLATE
     val audioUnavailable = controller.audioSourceUnavailableReason()
@@ -219,12 +239,21 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         ConnectionPhase.RECONNECTING -> "停止並保留待處理錄音"
         ConnectionPhase.LISTENING -> if (state.replayingSavedAudio) "暫停補處理" else "停止並儲存"
         ConnectionPhase.STOPPING -> "接收最後的字幕…"
-        else -> if (needsConnection) "先設定翻譯服務" else if (state.current == null) "開始即時翻譯" else "開始下一段"
+        else -> when {
+            needsConnection -> "先設定翻譯服務"
+            choice == LiveVideoSource.CAMERA -> "開啟攝影機並翻譯"
+            choice == LiveVideoSource.SCREEN -> "分享螢幕並翻譯"
+            state.current == null -> "開始即時翻譯"
+            else -> "開始下一段"
+        }
     }
     val onSessionAction: () -> Unit = {
         if (state.active) controller.stop()
         else if (needsConnection) { fullTranslation = false; onSettings() }
-        else controller.start()
+        else if (choice != null) {
+            fullTranslation = false
+            controller.startVideo(LiveVideoRequest(choice, translateVisibleText))
+        } else controller.start()
     }
     val current = state.current
     val liveSource = current?.settings?.sourceLanguage ?: source
@@ -280,6 +309,37 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                         else "收取現場或另一台裝置外放的聲音。同機 Teams 可能優先使用麥克風，即使 Teams 靜音也不保證釋放音源。",
                         style = MaterialTheme.typography.bodySmall, color = Color(0xFF657971))
                     audioUnavailable?.let { Text(it, color = Color(0xFF9A473E), style = MaterialTheme.typography.bodySmall) }
+                    if (videoAvailable) {
+                        HorizontalDivider(color = Canvas)
+                        Text("影像來源 · GPT-Live 1.2", fontWeight = FontWeight.SemiBold)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(null, LiveVideoSource.CAMERA, LiveVideoSource.SCREEN).forEach { item ->
+                                FilterChip(selected = choice == item, onClick = { selectedVideo = item },
+                                    label = { Text(item?.label ?: "純語音") }, enabled = !state.busy)
+                            }
+                        }
+                        if (choice != null) {
+                            if (connection.deployment != GPT_LIVE_12_ID)
+                                Text("請先確認這個自訂部署是 GPT-Live 1.2。", color = Purple, style = MaterialTheme.typography.bodySmall)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("自動翻譯畫面文字", Modifier.weight(1f), fontWeight = FontWeight.Medium)
+                                Switch(translateVisibleText, { translateVisibleText = it }, enabled = !state.busy)
+                            }
+                            Text(if (translateVisibleText) "畫面文字穩定後嘗試翻譯，說話時優先口譯。"
+                                else "用畫面協助辨識專有名詞。也可以在翻譯中按「翻譯畫面」。",
+                                style = MaterialTheme.typography.bodySmall)
+                            Text(if (choice == LiveVideoSource.SCREEN)
+                                "分享內容可能包含通知和敏感資料，建議選擇單一 App。只收麥克風的聲音。"
+                                else "預設使用後鏡頭，可切換前鏡頭。切到背景會關閉相機，麥克風繼續翻譯。",
+                                color = Color(0xFF923E2C), style = MaterialTheme.typography.bodySmall)
+                            Text("分享期間含語音約 US$0.07／分鐘。裝置僅保留字幕與用量，斷線無法補傳影音。",
+                                color = Color(0xFF657971), style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else if (video != null && connection.supportsVideo()) {
+                        Text("選擇「麥克風」後可使用攝影機或分享螢幕。", color = Mint, style = MaterialTheme.typography.bodySmall)
+                    } else if (video != null && connection.speechModel == SpeechModel.GPT_LIVE) {
+                        TextButton(onClick = onSettings, enabled = !state.busy) { Text("設定 GPT-Live 1.2 以使用影像翻譯") }
+                    }
                     HorizontalDivider(color = Canvas)
                     TextButton(onClick = { advanced = !advanced }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(0.dp)) {
                         Text("更多選項", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
@@ -317,6 +377,9 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                     if (editSetup) TextButton(onClick = { editSetup = false }) { Text("完成設定，回到字幕") }
                 }
             }
+            if (state.videoSession && video != null && sharing?.source != null) item {
+                VideoTools(video, sharing)
+            }
             if (state.active || (state.current != null && !editSetup)) item {
                 SectionCard {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -330,7 +393,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                         state.captionHint?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                         OutlinedButton(onClick = controller::selectCaptionRegion) { Text("框選字幕範圍") }
                     }
-                    if (state.current?.settings?.audioSource != AudioSource.TEAMS_CAPTIONS && !state.replayingSavedAudio && state.phase in setOf(ConnectionPhase.LISTENING, ConnectionPhase.RECONNECTING) && controller.reportsAudioLevel()) {
+                    if (!state.videoSession && state.current?.settings?.audioSource != AudioSource.TEAMS_CAPTIONS && !state.replayingSavedAudio && state.phase in setOf(ConnectionPhase.LISTENING, ConnectionPhase.RECONNECTING) && controller.reportsAudioLevel()) {
                         LinearProgressIndicator(progress = { state.audioInputStatus.level }, modifier = Modifier.fillMaxWidth(), color = Mint)
                         Text(when {
                             state.audioInputStatus.silencedBySystem -> "收音遭系統靜音"
@@ -405,9 +468,9 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         // Outside the scrolling content: the primary action remains reachable above navigation.
         Surface(color = Color.White, shadowElevation = 3.dp) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!state.active) Text("${if (captions) "框內辨識出的文字" else "音訊"}${if (knowledge != null) "與所選背景知識" else ""}會傳至 ${state.preferences.provider.label}。",
+                if (!state.active) Text("${if (choice != null) "麥克風與${choice.label}內容" else if (captions) "框內辨識出的文字" else "音訊"}${if (knowledge != null) "與所選背景知識" else ""}會傳至 ${state.preferences.provider.label}。",
                     style = MaterialTheme.typography.labelSmall, color = Color(0xFF657971))
-                if (state.current == null) TextButton(onClick = { fullTranslation = true }) { Text("全螢幕譯文") }
+                if (state.current == null && choice == null) TextButton(onClick = { fullTranslation = true }) { Text("全螢幕譯文") }
                 Button(onClick = onSessionAction, enabled = actionEnabled,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = if (state.active) Color(0xFF9A473E) else Mint)) {
@@ -426,7 +489,14 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                 TranscriptPanel("譯文", state.current?.settings?.targetLanguage?.label ?: target.label, state.current, TranscriptChannel.OUTPUT,
                     Purple, displayText = outputText, size = translationSize, onSize = { translationSize = it },
                     onExpand = { fullTranslation = false }, fullScreen = true,
-                    status = state.recoveryStatus.takeIf { state.active }, sessionAction = {
+                    status = when {
+                        sharing?.phase == SharePhase.SHARING -> "${sharing.source?.label}分享中 · 麥克風收音中"
+                        sharing?.phase == SharePhase.PAUSED -> "影像已關閉 · 麥克風收音中"
+                        else -> state.recoveryStatus.takeIf { state.active }
+                    }, sessionAction = {
+                        if (sharing?.phase == SharePhase.SHARING && video != null) {
+                            TextButton(onClick = video::pauseSharing) { Text("停止分享") }
+                        }
                         IconButton(onClick = onSessionAction, enabled = actionEnabled,
                             modifier = Modifier.semantics { contentDescription = actionLabel }) {
                             if (state.phase == ConnectionPhase.STOPPING) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -447,6 +517,36 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         text = { OutlinedTextField(speakerName, { speakerName = it.take(80) }, label = { Text("姓名或稱呼") }, singleLine = true) },
         confirmButton = { TextButton(onClick = { controller.setSpeaker(speakerName); customSpeaker = false }) { Text("套用") } },
         dismissButton = { TextButton(onClick = { customSpeaker = false }) { Text("取消") } })
+}
+
+@Composable private fun VideoTools(video: LiveVideo, status: LiveVideoStatus) {
+    val camera = status.source == LiveVideoSource.CAMERA
+    val sharing = status.phase == SharePhase.SHARING
+    SectionCard {
+        if (camera && (sharing || status.phase == SharePhase.STARTING)) {
+            Box(Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF122522)), contentAlignment = Alignment.Center) {
+                video.Preview(Modifier.fillMaxSize())
+            }
+        }
+        when (status.phase) {
+            SharePhase.CONNECTING -> Text("正在取得授權並建立 WebRTC 連線…")
+            SharePhase.STARTING -> Text("正在準備影像…")
+            SharePhase.PAUSED -> OutlinedButton(onClick = video::resumeSharing) {
+                Text(if (camera) "重新開啟攝影機" else "重新選擇分享畫面")
+            }
+            SharePhase.SHARING -> {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (camera) OutlinedButton(onClick = video::switchCamera) {
+                        Text(if (status.front) "切換後鏡頭" else "切換前鏡頭")
+                    }
+                    Button(onClick = video::translateView) { Text("翻譯畫面") }
+                }
+                if (!camera) Text("切到要分享的 App。建議使用分割畫面同時查看譯文。", style = MaterialTheme.typography.bodySmall)
+            }
+            SharePhase.OFF -> Unit
+        }
+        status.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Purple) }
+    }
 }
 
 private val captionFontSizes = listOf(15, 18, 22, 28, 36, 48)

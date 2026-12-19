@@ -17,6 +17,63 @@ import kotlinx.serialization.encodeToString
 import kotlin.test.*
 
 class AppLogicTest {
+    @Test fun videoUsesOneTransportKeepsFinalDeltasAndDoesNotAutoShareOnNextStart() = runTest {
+        val base = configuredServices()
+        val stopped = CompletableDeferred<Unit>()
+        var videoStarts = 0
+        val video = object : LiveVideo {
+            override val status = kotlinx.coroutines.flow.MutableStateFlow(LiveVideoStatus())
+            override suspend fun run(request: LiveVideoRequest, connection: FoundryConnection, key: String,
+                                     settings: SessionSettings, callbacks: VideoCallbacks) {
+                videoStarts++
+                assertEquals(LiveVideoSource.SCREEN, request.source)
+                assertEquals("gpt-live-1.2", connection.deployment)
+                assertEquals("short-key", key)
+                assertTrue("visible context" in translationInstructions(settings, video = true))
+                callbacks.ready()
+                callbacks.transcript(TranscriptDelta(TranscriptChannel.INPUT, "Hello", 0, 300))
+                callbacks.transcript(TranscriptDelta(TranscriptChannel.OUTPUT, "你", 400, 500))
+                stopped.await()
+                callbacks.transcript(TranscriptDelta(TranscriptChannel.OUTPUT, "好", 500, 600))
+                callbacks.usage(UsageSample("video", UsageKind.VIDEO, seconds = 1.0, estimated = true))
+            }
+            override fun stop() { stopped.complete(Unit) }
+            override fun pauseSharing() = Unit
+            override fun resumeSharing() = Unit
+            override fun switchCamera() = Unit
+            override fun translateView() = Unit
+            @androidx.compose.runtime.Composable override fun Preview(modifier: androidx.compose.ui.Modifier) = Unit
+        }
+        val platform = object : PlatformServices by base, VideoPlatform { override val liveVideo = video }
+        val original = FakeTransport()
+        val controller = AppController(platform, original, StandardTestDispatcher(testScheduler))
+        val request = LiveVideoRequest(LiveVideoSource.SCREEN, false)
+        controller.startVideo(request)
+        assertFalse(controller.state.value.active)
+        assertEquals(0, videoStarts)
+        controller.setAiParagraphs(false)
+        assertTrue(controller.saveConnection("https://example.openai.azure.com", "gpt-live-1.2", ""))
+        controller.startVideo(request)
+        controller.state.first { it.phase == ConnectionPhase.LISTENING }
+        assertTrue(controller.state.value.videoSession)
+        assertEquals(0, base.mic.starts)
+        assertEquals(0, original.starts)
+        controller.stop()
+        controller.state.first { !it.active }
+        val record = AppRepository(base.memory).history().single()
+        assertEquals("你好", liveCaptionText(record, TranscriptChannel.OUTPUT))
+        assertEquals(UsageKind.VIDEO, record.usage!!.samples.single().kind)
+        assertFalse(controller.state.value.videoSession)
+        controller.start()
+        runCurrent()
+        assertEquals(1, videoStarts)
+        assertEquals(1, original.starts)
+        controller.stop()
+        controller.state.first { !it.active }
+        controller.dispose()
+    }
+
+
     @Test fun unexpectedDisconnectCanBeDownloadedAfterRestartWithoutMeetingContent() = runTest {
         val services = configuredServices()
         val transport = FakeTransport().apply {

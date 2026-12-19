@@ -21,8 +21,8 @@ fun FoundryConnection.priceCheckedDates(): String =
 
 fun SpeechModel.price(provider: ModelProvider, modelId: String = this.modelId): ModelPrice = when (this) {
     SpeechModel.GPT_LIVE -> when {
-        modelId == GPT_LIVE_12_ID -> ModelPrice("US$0.05／語音分鐘",
-            "依使用中的純語音會話時間估算，文字補譯及 AI 分段另計。",
+        modelId == GPT_LIVE_12_ID -> ModelPrice("純語音 US$0.05／分 · 含影像 US$0.07／分",
+            "語音每分鐘 US$0.05，分享攝影機或螢幕期間每分鐘加收 US$0.02。文字補譯及 AI 分段另計。",
             if (provider == ModelProvider.OPENAI) "https://developers.openai.com/api/docs/models/$GPT_LIVE_12_ID" else FOUNDRY_LIVE_12_PRICING)
         provider == ModelProvider.OPENAI -> ModelPrice("US$0.05／會話分鐘", "WebSocket 連線期間按秒計費，包含靜音。後端模型、工具及 AI 分段另計。", OPENAI_PRICING_URL)
         else -> ModelPrice("Azure 費率待確認\nOpenAI 參考 US$0.05／會話分鐘", "此數字是 OpenAI 公開費率，不是 Azure 報價。Foundry 依實際部署計價；會話包含靜音，AI 分段另計。", OPENAI_PRICING_URL)

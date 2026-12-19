@@ -10,6 +10,7 @@ enum class SpeechModel(val modelId: String, val label: String, val description: 
     LIVE_TRANSCRIBE("gpt-live-transcribe", "GPT Live Transcribe ＋文字翻譯", "先轉錄，再使用下方文字模型翻譯；支援背景知識，另計文字模型用量。"),
     MAI_TRANSCRIBE("MAI-Transcribe-2-Streaming", "MAI Transcribe 2 Streaming ＋文字翻譯（預覽）", "僅 Microsoft Foundry；需 services.ai.azure.com 資源端點及對應部署。先轉錄，再由文字模型翻譯。"),
     ;
+    val protocolLabel: String get() = if (this == GPT_LIVE) "GPT-Live" else label
     val transcribes: Boolean get() = this == LIVE_TRANSCRIBE || this == MAI_TRANSCRIBE
     fun supportedBy(provider: ModelProvider): Boolean = provider == ModelProvider.FOUNDRY || this != MAI_TRANSCRIBE
 }
@@ -24,12 +25,17 @@ data class SpeechModelPreset(
     fun supportedBy(service: ModelProvider) = (provider == null || provider == service) && kind.supportedBy(service)
 }
 
+const val GPT_LIVE_12_ID = "gpt-live-1.2"
+
 val speechModelPresets = listOf(
+    SpeechModelPreset(SpeechModel.GPT_LIVE, GPT_LIVE_12_ID, "GPT-Live 1.2"),
     SpeechModelPreset(SpeechModel.GPT_LIVE, "gpt-live-1.1", "GPT-Live 1.1", ModelProvider.OPENAI)
 ) + SpeechModel.entries.map { SpeechModelPreset(it) }
 
-fun openAiSpeechPreset(modelId: String): SpeechModelPreset? =
-    speechModelPresets.firstOrNull { it.modelId == modelId && it.supportedBy(ModelProvider.OPENAI) }
+fun speechPreset(modelId: String, provider: ModelProvider): SpeechModelPreset? =
+    speechModelPresets.firstOrNull { it.modelId == modelId && it.supportedBy(provider) }
+
+fun openAiSpeechPreset(modelId: String): SpeechModelPreset? = speechPreset(modelId, ModelProvider.OPENAI)
 
 @Serializable
 enum class TextModel(val modelId: String, val label: String, val effort: String?) {

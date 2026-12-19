@@ -684,8 +684,9 @@ private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
                 deployment = it.modelId
             }
             Text(speechKind.description, style = MaterialTheme.typography.bodySmall)
-            Text(speechKind.price(provider).note, style = MaterialTheme.typography.bodySmall, color = Color(0xFF657971))
-            TextButton(onClick = { runCatching { uriHandler.openUri(speechKind.price(provider).sourceUrl) }.onFailure { controller.inform("無法開啟定價網頁。") } }) { Text("語音費用來源 ↗") }
+            val speechPrice = speechKind.price(provider, previewConnection.deployment)
+            Text(speechPrice.note, style = MaterialTheme.typography.bodySmall, color = Color(0xFF657971))
+            TextButton(onClick = { runCatching { uriHandler.openUri(speechPrice.sourceUrl) }.onFailure { controller.inform("無法開啟定價網頁。") } }) { Text("語音費用來源 ↗") }
             if (!isOpenAi) Text("選單會顯示模型與部署名稱；若使用自訂部署，請選「新增自訂部署…」，儲存後即可直接選用。", style = MaterialTheme.typography.bodySmall)
             if (speechKind == SpeechModel.REALTIME_TRANSLATE) {
                 ModelDropdown("原文字幕", state.preferences, previewConnection, ModelRole.SOURCE_TRANSCRIPT, !state.busy,
@@ -777,7 +778,7 @@ private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
     val options = modelSelections(preferences, connection, role)
     val selected = connection.selection(role)
     fun price(selection: ModelSelection): String? = when (role) {
-        ModelRole.SPEECH -> SpeechModel.entries.find { it.name == selection.kind }?.price(connection.provider)?.label
+        ModelRole.SPEECH -> SpeechModel.entries.find { it.name == selection.kind }?.price(connection.provider, selection.modelId)?.label
         ModelRole.TEXT -> TextModel.entries.find { it.name == selection.kind }?.price(connection.provider)?.label
         ModelRole.SOURCE_TRANSCRIPT -> null
     }
@@ -802,7 +803,7 @@ private val captionPanelHeights = listOf(160, 230, 280, 330, 380, 430)
             Text(if (foundry) "填入此資源內的實際部署名稱；回到設定儲存後，便會保留在選單中。"
                 else "標準模型可直接從選單選取。只有使用其他版本或相容模型時，才需在此指定名稱。", style = MaterialTheme.typography.bodySmall)
             val kinds = when (role) {
-                ModelRole.SPEECH -> SpeechModel.entries.filter { it.supportedBy(provider) }.map { it.name to it.label }
+                ModelRole.SPEECH -> SpeechModel.entries.filter { it.supportedBy(provider) }.map { it.name to it.protocolLabel }
                 ModelRole.TEXT -> TextModel.entries.map { it.name to it.label }
                 ModelRole.SOURCE_TRANSCRIPT -> emptyList()
             }

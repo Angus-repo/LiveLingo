@@ -23,8 +23,10 @@ class FoundryDiagnosticsTest {
     @Test fun startupErrorSummaryKeepsActionableSchemaAndAccessReasons() {
         val schema = "Unknown parameter: 'session.voice'. Use 'session.audio.output.voice'."
         assertEquals(schema, startupErrorSummary(errorBody(schema), "private-key"))
-        val access = "Your project does not have access to model `gpt-live-1.1`."
-        assertEquals(access, startupErrorSummary(errorBody(access), "private-key"))
+        for (model in listOf("gpt-live-1.1", "gpt-live-1.2")) {
+            val access = "Your project does not have access to model `$model`."
+            assertEquals(access, startupErrorSummary(errorBody(access), "private-key"))
+        }
         assertNull(startupErrorSummary("not JSON", "private-key"))
         assertNull(startupErrorSummary("{}", "private-key"))
         assertNull(startupErrorSummary(errorBody("x".repeat(16_385)), "private-key"))

@@ -9,17 +9,24 @@ const val FOUNDRY_PRICING_URL = "https://azure.microsoft.com/en-us/pricing/detai
 private const val FOUNDRY_REALTIME_PRICING = "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/a-new-chapter-for-realtime-ai-reasoning-translation-and-real-time-transcription/4517124"
 private const val FOUNDRY_TRANSCRIPTION_PRICING = "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/introducing-gpt-transcribe-and-gpt-live-transcribe-in-microsoft-foundry/4541740"
 
-internal const val OPENAI_LIVE_PRICE_CHECKED_DATE = "2026-12-02"
+private const val FOUNDRY_LIVE_12_PRICING = "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-live-1-2-in-microsoft-foundry-smarter-more-steerable-real-time-voice/4583700"
 
 fun FoundryConnection.priceCheckedDates(): String =
-    if (provider == ModelProvider.OPENAI && openAiSpeechPreset(deployment)?.kind == SpeechModel.GPT_LIVE)
-        "語音 $OPENAI_LIVE_PRICE_CHECKED_DATE、其他 $PRICE_CHECKED_DATE"
-    else PRICE_CHECKED_DATE
+    when {
+        speechModel == SpeechModel.GPT_LIVE && deployment == GPT_LIVE_12_ID -> "語音 2026-12-19、其他 $PRICE_CHECKED_DATE"
+        provider == ModelProvider.OPENAI && openAiSpeechPreset(deployment)?.kind == SpeechModel.GPT_LIVE ->
+            "語音 2026-12-02、其他 $PRICE_CHECKED_DATE"
+        else -> PRICE_CHECKED_DATE
+    }
 
-fun SpeechModel.price(provider: ModelProvider): ModelPrice = when (this) {
-    SpeechModel.GPT_LIVE -> if (provider == ModelProvider.OPENAI)
-        ModelPrice("US$0.05／會話分鐘", "WebSocket 連線期間按秒計費，包含靜音。後端模型、工具及 AI 分段另計。", OPENAI_PRICING_URL)
-    else ModelPrice("Azure 費率待確認\nOpenAI 參考 US$0.05／會話分鐘", "此數字是 OpenAI 公開費率，不是 Azure 報價。Foundry 依實際部署計價；會話包含靜音，AI 分段另計。", OPENAI_PRICING_URL)
+fun SpeechModel.price(provider: ModelProvider, modelId: String = this.modelId): ModelPrice = when (this) {
+    SpeechModel.GPT_LIVE -> when {
+        modelId == GPT_LIVE_12_ID -> ModelPrice("US$0.05／語音分鐘",
+            "依使用中的純語音會話時間估算，文字補譯及 AI 分段另計。",
+            if (provider == ModelProvider.OPENAI) "https://developers.openai.com/api/docs/models/$GPT_LIVE_12_ID" else FOUNDRY_LIVE_12_PRICING)
+        provider == ModelProvider.OPENAI -> ModelPrice("US$0.05／會話分鐘", "WebSocket 連線期間按秒計費，包含靜音。後端模型、工具及 AI 分段另計。", OPENAI_PRICING_URL)
+        else -> ModelPrice("Azure 費率待確認\nOpenAI 參考 US$0.05／會話分鐘", "此數字是 OpenAI 公開費率，不是 Azure 報價。Foundry 依實際部署計價；會話包含靜音，AI 分段另計。", OPENAI_PRICING_URL)
+    }
     SpeechModel.REALTIME_TRANSLATE -> if (provider == ModelProvider.OPENAI)
         ModelPrice("US$0.034／音訊分鐘", "若另開原文轉錄，GPT Realtime Whisper 為 US$0.017／音訊分鐘；AI 分段另計。", OPENAI_PRICING_URL)
     else ModelPrice("US$2.04／音訊小時", "Global Standard 公開參考價，約 US$0.034／分鐘。原文轉錄及 AI 分段另計。", FOUNDRY_REALTIME_PRICING)

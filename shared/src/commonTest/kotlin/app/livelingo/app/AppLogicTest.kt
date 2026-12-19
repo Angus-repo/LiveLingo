@@ -493,6 +493,40 @@ class AppLogicTest {
         controller.stop(); runCurrent(); controller.dispose()
     }
 
+    @Test fun live12ProbeAndRestartUseTheSelectedVersionAndKeepFoundryNamesPrivate() = runTest {
+        for (provider in ModelProvider.entries) {
+            val services = configuredServices()
+            val transport = FakeTransport()
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val controller = AppController(services, transport, dispatcher)
+            controller.selectProvider(provider)
+            val openAi = provider == ModelProvider.OPENAI
+            val endpoint = controller.state.value.preferences.connection().endpoint
+            if (openAi) assertTrue(controller.saveConnection(endpoint, "gpt-live-1.1", "previous-key"))
+            val previous = controller.state.value.preferences.connection()
+            controller.testConnection(endpoint, "gpt-live-1.2", "", SpeechModel.GPT_LIVE)
+            runCurrent()
+            assertEquals(previous, controller.state.value.preferences.connection())
+            assertEquals("gpt-live-1.2", transport.probeConnections.single().deployment)
+            val report = assertNotNull(controller.state.value.lastConnectionReport)
+            assertTrue("GPT-Live 1.2" in report)
+            assertEquals(openAi, "gpt-live-1.2" in report)
+            assertEquals(0, services.mic.starts)
+            assertTrue(controller.saveConnection(endpoint, "gpt-live-1.2", "", speechKind = SpeechModel.GPT_LIVE))
+            controller.dispose()
+
+            val live = FakeTransport()
+            val reopened = AppController(services, live, dispatcher)
+            reopened.start()
+            runCurrent()
+            assertEquals(transport.probeConnections.single(), live.connections.single())
+            assertEquals(if (openAi) "previous-key" else "short-key", live.keys.single())
+            reopened.stop()
+            runCurrent()
+            reopened.dispose()
+        }
+    }
+
     @Test fun providersKeepIndependentKeysModelsAndSurviveRestart() = runTest {
         val services = configuredServices()
         val transport = FakeTransport()

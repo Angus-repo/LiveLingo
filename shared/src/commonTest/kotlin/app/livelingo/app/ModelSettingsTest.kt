@@ -79,6 +79,47 @@ class ModelSettingsTest {
         assertNotEquals(original.costRateKey(), restored.costRateKey())
     }
 
+    @Test fun live12UsesTheSameModelForProbesAndVoiceOnBothProviders() {
+        for (provider in ModelProvider.entries) {
+            val prefs = AppPreferences(provider = provider, foundryEndpoint = "https://demo.openai.azure.com")
+            val original = prefs.connection()
+            val options = modelSelections(prefs, original, ModelRole.SPEECH)
+            val live = options.single { it.modelId == "gpt-live-1.2" }
+            val openAi = provider == ModelProvider.OPENAI
+            val label = if (openAi) "GPT-Live 1.2" else "GPT-Live 1.2 · 部署：gpt-live-1.2"
+            assertEquals(label, live.menuLabel(ModelRole.SPEECH, provider))
+            assertEquals(SpeechModel.GPT_LIVE.name, live.kind)
+            assertNull(live.validationError(ModelRole.SPEECH, provider))
+            if (openAi) assertNotNull(live.copy(kind = SpeechModel.REALTIME_TRANSLATE.name).validationError(ModelRole.SPEECH, provider))
+            val next = original.copy(deployment = live.modelId, speechModel = SpeechModel.valueOf(live.kind))
+            assertEquals(original.webSocketUrl(), next.webSocketUrl())
+            assertEquals(original.credentialEndpoint(), next.credentialEndpoint())
+            assertNotEquals(original.costRateKey(), next.costRateKey())
+            assertEquals(0.05, next.defaultCostRates().voicePerMinute)
+            val price = next.speechModel.price(provider, next.deployment)
+            assertTrue("0.05" in price.label)
+            assertTrue(if (openAi) "developers.openai.com" in price.sourceUrl else "microsoft.com" in price.sourceUrl)
+            val saved = prefs.copy(savedModelChoices = prefs.rememberModelChoices(next))
+            assertEquals(1, modelSelections(saved, next, ModelRole.SPEECH).count { it == live })
+            for (payload in listOf(foundryProbePayload(next), foundryStartPayload(next, SessionSettings()))) {
+                val start = WireJson.parseToJsonElement(payload).jsonObject
+                assertEquals("session.start", start.eventString("type"))
+                val session = start.getValue("session").jsonObject
+                assertEquals("gpt-live-1.2", session.eventString("model"))
+                assertFalse("video" in session)
+            }
+        }
+    }
+
+    @Test fun customLiveDeploymentKeepsItsNameWithoutAssumingAVersionOrRate() {
+        val connection = FoundryConnection("https://demo.openai.azure.com", "team-live")
+        val choice = connection.selection(ModelRole.SPEECH)
+        assertEquals("GPT-Live · 部署：team-live", choice.menuLabel(ModelRole.SPEECH, connection.provider))
+        assertNull(connection.defaultCostRates().voicePerMinute)
+        val start = WireJson.parseToJsonElement(foundryStartPayload(connection, SessionSettings())).jsonObject
+        assertEquals("team-live", start.getValue("session").jsonObject.eventString("model"))
+    }
+
     @Test fun bothProvidersDefaultToLuna() {
         val p = AppPreferences()
         assertEquals("gpt-6-luna", p.foundryTextModel); assertEquals("gpt-6-luna", p.openaiTextModel)

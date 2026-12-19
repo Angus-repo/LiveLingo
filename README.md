@@ -2,6 +2,11 @@
 
 LiveLingo 使用 Kotlin Multiplatform 與 Compose Multiplatform，在 Android 和 iOS 上提供即時字幕翻譯。可連線至 Microsoft Foundry 或 OpenAI。
 
+0.1.31 新增 GPT-Live 1.2 即時語音翻譯。更新會保留原本的模型與金鑰。在「設定 → 即時語音模型」選取 **GPT-Live 1.2**，按「測試連線」確認後再按「儲存連線設定」。
+
+- OpenAI 使用 `gpt-live-1.2`。Microsoft Foundry 的同名選項適用於部署名稱也是 `gpt-live-1.2` 的資源。如果名稱不同，選「新增自訂部署… → GPT-Live」，填入實際的 1.2 部署名稱。
+- 沿用 WebSocket 語音與字幕流程，不啟用視訊。兩個服務的純語音使用中費率皆為每分鐘 US$0.05（2026-12-19 查核）。自訂部署請依合約設定費率，文字補譯與 AI 分段另計。[OpenAI 模型與費率](https://developers.openai.com/api/docs/models/gpt-live-1.2) · [Foundry 部署](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/gpt-live) · [Microsoft 費率](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-live-1-2-in-microsoft-foundry-smarter-more-steerable-real-time-voice/4583700)
+
 0.1.28 可在「設定 → OpenAI → 即時語音模型」選擇 GPT-Live 1.1，按「儲存連線設定」後生效。模型 ID 為 `gpt-live-1.1`，沿用現有的語音翻譯與補譯流程。OpenAI 的 WebSocket 會話費率為每分鐘 US$0.05，按秒計費（2026-12-02 查核）。[OpenAI 模型與費率](https://developers.openai.com/api/docs/models/gpt-live-1.1)
 
 0.1.21 會將連續兩次未完整翻譯的句子保留待補譯，同一場會議繼續收音與翻譯。停止後可從即時翻譯頁或逐字稿補譯這些句子。完成的譯文依原時間顯示。

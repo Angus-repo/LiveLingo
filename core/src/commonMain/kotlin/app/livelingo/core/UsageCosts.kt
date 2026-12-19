@@ -41,10 +41,10 @@ data class CostRates(
 }
 
 fun FoundryConnection.defaultCostRates(): CostRates {
-    // Azure GPT-Live pricing and arbitrary OpenAI IDs cannot be inferred from a display label.
+    // Custom GPT-Live deployment names do not identify the model version or its price.
     val knownSpeech = provider == ModelProvider.FOUNDRY || openAiSpeechPreset(deployment)?.kind == speechModel
     val speech = if (!knownSpeech) null else when (speechModel) {
-        SpeechModel.GPT_LIVE -> if (provider == ModelProvider.OPENAI) 0.05 else null
+        SpeechModel.GPT_LIVE -> if (provider == ModelProvider.OPENAI || deployment == GPT_LIVE_12_ID) 0.05 else null
         SpeechModel.REALTIME_TRANSLATE -> 0.034
         SpeechModel.LIVE_TRANSCRIBE -> 0.017
         SpeechModel.MAI_TRANSCRIBE -> 0.009

@@ -984,9 +984,9 @@ private fun connectionReport(connection: FoundryConnection, diagnostic: FoundryD
         }
         val basePath = if (connection.speechModel == SpeechModel.MAI_TRANSCRIBE) "/mai/v1" else if (connection.provider == ModelProvider.OPENAI) "/v1" else "/openai/v1"
         appendLine("資源：wss://${if (connection.provider == ModelProvider.OPENAI) "api.openai.com" else endpointFamily}$basePath$safePath")
-        val preset = if (connection.provider == ModelProvider.OPENAI) openAiSpeechPreset(connection.deployment.trim()) else null
-        appendLine("語音模型類型：${preset?.label ?: connection.speechModel.label}")
-        val knownModel = preset?.modelId
+        val preset = speechPreset(connection.deployment.trim(), connection.provider)?.takeIf { it.kind == connection.speechModel }
+        appendLine("語音模型類型：${preset?.label ?: connection.speechModel.protocolLabel}")
+        val knownModel = preset?.modelId?.takeIf { connection.provider == ModelProvider.OPENAI }
         appendLine("${if (connection.provider == ModelProvider.OPENAI) "模型" else "部署"}名稱：${knownModel?.let { safeDiagnosticField(it, secret) } ?: "已遮蔽（${connection.deployment.length} 個字元）"}")
         diagnostic.providerCode?.let { appendLine("服務錯誤碼：${safeDiagnosticField(it, secret)}") }
         diagnostic.providerType?.let { appendLine("服務錯誤類型：${safeDiagnosticField(it, secret)}") }

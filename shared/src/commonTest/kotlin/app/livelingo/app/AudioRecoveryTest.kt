@@ -13,6 +13,102 @@ import kotlin.test.*
 class AudioRecoveryTest {
     private val connection = FoundryConnection("https://example.openai.azure.com")
     private val settings = SessionSettings()
+    private val live12 = FoundryConnection("https://api.openai.com", GPT_LIVE_12_ID, ModelProvider.OPENAI,
+        textDeployment = "gpt-6-luna")
+    private val automatic = SessionSettings(provider = ModelProvider.OPENAI, autoTranscribe = true)
+
+    @Test fun speechBackupReplaysOnlyMissingAudioAfterStopAndKeepsTheNewModelForFollowingWindows() = runTest {
+        val journal = AudioJournal(RecoveryStorage(), "no-text", live12, StandardTestDispatcher(testScheduler))
+        val capture = Channel<ByteArray>(Channel.UNLIMITED)
+        repeat(3) { index -> capture.trySend(ByteArray(4800) { index.toByte() }) }
+        capture.close()
+        val inputs = mutableListOf<Int>()
+        val usage = mutableListOf<UsageSample>()
+        val starts = mutableListOf<Long>()
+        var switches = 0
+        var sequence = 0
+        val delegate = ScriptTransport { audio, ready, send, _ ->
+            ready()
+            val bytes = audio.receive()
+            inputs += bytes[0].toInt()
+            for (unused in audio) fail("unexpected second frame")
+            if (inputs.size == 2)
+                throw TranslationFailure("no text", FoundryDiagnostic(FoundryStages.STOP, "NO_TRANSCRIPT"))
+            send(TranscriptDelta(TranscriptChannel.OUTPUT, "字幕", 0, 100))
+        }
+        val transport = object : TranslationTransport by delegate {
+            override suspend fun run(connection: FoundryConnection, apiKey: String, settings: SessionSettings,
+                audio: ReceiveChannel<ByteArray>, onReady: suspend () -> Unit, onTranscript: suspend (TranscriptDelta) -> Unit,
+                onNotice: suspend (TranslationNotice) -> Unit) {
+                val expected = if (inputs.size < 2) live12 else live12.asTranscriber()
+                assertEquals(expected, connection)
+                assertEquals(expected.speechModel, settings.speechModel)
+                assertEquals(inputs.size < 2, settings.autoTranscribe)
+                delegate.run(connection, apiKey, settings, audio, onReady, onTranscript, onNotice)
+            }
+        }
+        RecoveringTranslationSession(journal, transport, windowBytes = 4800).run("key", automatic, capture, {},
+            { _, _, events, checkpoint, _ -> if (checkpoint != null) starts += events.single().startMs },
+            {}, { _, _ -> fail("unexpected retry") }, { usage += it }, { false }, { "${sequence++}" }, {},
+            onSpeechBackup = { switches++ })
+        assertEquals(1, switches)
+        assertEquals(listOf(0, 1, 1, 2), inputs)
+        assertEquals(listOf(0L, 100L, 200L), starts)
+        assertEquals(listOf(UsageKind.VOICE, UsageKind.VOICE, UsageKind.SOURCE, UsageKind.SOURCE), usage.map { it.kind })
+        assertEquals(4, usage.map { it.id }.distinct().size)
+        assertEquals(0L, journal.state.pendingChunks)
+        assertEquals(live12, journal.state.connection)
+    }
+
+    @Test fun emptyOrOfflineBackupNeverRetriesAndLeavesUnacknowledgedAudioAvailable() = runTest {
+        for (offline in listOf(false, true)) {
+            val storage = RecoveryStorage()
+            val journal = AudioJournal(storage, "no-text", live12, StandardTestDispatcher(testScheduler))
+            val chunk = byteArrayOf(1, 2)
+            val capture = Channel<ByteArray>(1).also { it.trySend(chunk); it.close() }
+            var calls = 0
+            val transport = ScriptTransport { audio, ready, _, _ ->
+                ready()
+                assertContentEquals(chunk, audio.receive())
+                if (++calls == 1)
+                    throw TranslationFailure("no text", FoundryDiagnostic(FoundryStages.STREAM, "NO_TRANSCRIPT"))
+                if (offline) throw TranslationFailure("offline", FoundryDiagnostic(FoundryStages.HANDSHAKE, "CONNECT"))
+                for (unused in audio) fail("unexpected frame")
+            }
+            val problem = assertFailsWith<TranslationFailure> {
+                RecoveringTranslationSession(journal, transport).run("key", automatic, capture,
+                    {}, { _, _, _, _, _ -> fail("unsuccessful backup must not acknowledge PCM") },
+                    {}, { _, _ -> fail("unexpected retry") }, {}, { true }, { "try-$calls" }, {})
+            }
+            assertEquals(if (offline) "CONNECT" else "NO_TRANSCRIPT", problem.diagnostic?.code)
+            assertEquals(2, calls)
+            val saved = AudioJournal(storage, "no-text", live12, StandardTestDispatcher(testScheduler))
+            assertEquals(1L, saved.state.pendingChunks)
+            assertContentEquals(chunk, saved.read(0))
+        }
+    }
+
+    @Test fun missingTextCannotReplayFilteredOrOptedOutSpeech() = runTest {
+        for (filtered in listOf(false, true)) {
+            val journal = AudioJournal(RecoveryStorage(), "filtered", live12, StandardTestDispatcher(testScheduler))
+            val capture = Channel<ByteArray>(1).also { it.trySend(byteArrayOf(1, 2)); it.close() }
+            var attempts = 0
+            val transport = ScriptTransport { audio, ready, _, notice ->
+                attempts++
+                ready()
+                audio.receive()
+                if (filtered) notice(TranslationNotice("filtered", FoundryDiagnostic(FoundryStages.STREAM, "CONTENT_FILTER")))
+                throw TranslationFailure("no text", FoundryDiagnostic(FoundryStages.STREAM, "NO_TRANSCRIPT"))
+            }
+            assertFailsWith<TranslationFailure> {
+                RecoveringTranslationSession(journal, transport).run("key", automatic.copy(autoTranscribe = filtered),
+                    capture, {}, { _, _, _, _, _ -> }, {}, { _, _ -> fail() }, {}, { true }, { "id" }, {},
+                    onSpeechBackup = { fail("backup must not start") })
+            }
+            assertEquals(1, attempts)
+            assertEquals(filtered, journal.state.blocked)
+        }
+    }
 
     @Test fun timeoutReplaysSentAndUnsentAudioAndRetainsCaptureDuringBackoff() = runTest {
         val storage = RecoveryStorage()

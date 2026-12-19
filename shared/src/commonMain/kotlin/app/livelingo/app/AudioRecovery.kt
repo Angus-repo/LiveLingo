@@ -185,6 +185,7 @@ internal class RecoveringTranslationSession(
         recoverDeferred: Boolean = false,
         onDeferred: (DeferredAudio) -> Unit = {},
         onVoicePreview: (TranscriptDelta) -> Unit = {},
+        onSpeechBackup: () -> Unit = {},
     ) = coroutineScope {
         check(!journal.state.blocked) { "Content-filtered audio cannot be replayed" }
         val revision = MutableStateFlow(0L)
@@ -218,6 +219,7 @@ internal class RecoveringTranslationSession(
         var omitRecentContext = false
         var attempt = 0
         var filtered = false
+        var backupStart: Long? = null
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -227,6 +229,11 @@ internal class RecoveringTranslationSession(
                 initial = false
                 val start = deferred?.start ?: state.committed
                 val offset = deferred?.startBytes ?: state.committedBytes
+                // A backup only changes the transport for this run. The original provider,
+                // credential binding and durable journal stay unchanged.
+                val backup = backupStart != null
+                val connection = if (backup) state.connection.asTranscriber() else state.connection
+                val backupSignal = if (backup && start != backupStart) MissingSpeechDetector() else null
                 val newLiveAudio = !recoverDeferred && deferred == null && start >= savedAudioEnd
                 // GPT-Live paces its own socket. Keep feeding it newly captured audio after a
                 // healthy checkpoint instead of repeatedly closing at the backlog's old end.
@@ -243,11 +250,18 @@ internal class RecoveringTranslationSession(
                 val currentAttempt = attempt++
                 onAttempt(currentAttempt, start)
                 val usagePrefix = attemptId()
-                transport.setUsageListener { onUsage(it.copy(id = "$usagePrefix:${it.id}")) }
+                transport.setUsageListener {
+                    val kind = if (backup && it.kind == UsageKind.VOICE) UsageKind.SOURCE else it.kind
+                    onUsage(it.copy(id = "$usagePrefix:${it.id}", kind = kind))
+                }
                 var end = start
                 var endBytes = offset
                 var drained = false
-                val sessionSettings = if (omitRecentContext) settings else settings.withRecoveryContext(contextForSegment(start))
+                val sessionSettings = when {
+                    backup -> settings.copy(speechModel = SpeechModel.LIVE_TRANSCRIBE, autoTranscribe = false)
+                    omitRecentContext -> settings
+                    else -> settings.withRecoveryContext(contextForSegment(start))
+                }
                 try {
                     coroutineScope {
                         val paceReplay = audioRetryEnd != null || deferred != null
@@ -265,6 +279,7 @@ internal class RecoveringTranslationSession(
                                         delay(audioMillis - sentMillis)
                                         sentMillis = audioMillis
                                     }
+                                    if (backupSignal != null && !backupSignal.substantial) backupSignal.feed(bytes)
                                     queue.send(bytes)
                                     end++
                                     endBytes += bytes.size
@@ -275,7 +290,7 @@ internal class RecoveringTranslationSession(
                             queue.close()
                         }
                         try {
-                            transport.run(journal.state.connection, key, sessionSettings, queue, onReady = {
+                            transport.run(connection, key, sessionSettings, queue, onReady = {
                                 onReady()
                                 meetingWasReady = true
                                 readyForReplay.complete(Unit)
@@ -308,6 +323,13 @@ internal class RecoveringTranslationSession(
                             if (!drained) throw TranslationFailure("服務提前中斷，正在保留錄音以便恢復。", FoundryDiagnostic(FoundryStages.STREAM, "CONNECTION_CLOSED"))
                         } finally { feeder.cancelAndJoin() }
                     }
+                    // Never acknowledge the missing window if the second service also produced
+                    // no text. Empty, quiet windows later in the call are still normal.
+                    if (backup && (start == backupStart || backupSignal?.substantial == true) &&
+                        events.none { it.text.isNotBlank() }) {
+                        throw TranslationFailure("備援轉錄仍未收到文字，已保留錄音供稍後補回。",
+                            FoundryDiagnostic(FoundryStages.STOP, "NO_TRANSCRIPT"))
+                    }
                     // Do not erase known text if the provider finishes a replay without returning it.
                     val checkpoint = AudioWindowCheckpoint(start, end, endBytes)
                     onSnapshot(start, currentAttempt, events, checkpoint, true)
@@ -324,8 +346,22 @@ internal class RecoveringTranslationSession(
                         filtered = true
                         journal.blockReplay()
                     }
-                    if (filtered || !allowRetry()) throw failure
+                    if (filtered || backup) throw failure
                     val diagnostic = failure.diagnostic
+                    if (diagnostic?.code == "NO_TRANSCRIPT" && settings.autoTranscribe &&
+                        state.connection.canRecoverSpeech() && meetingWasReady && journal.state.next > start &&
+                        events.none { it.text.isNotBlank() }) {
+                        // A user stop drains already accepted PCM. It may still need one
+                        // transcription pass. Explicit cancellation always wins.
+                        currentCoroutineContext().ensureActive()
+                        backupStart = start
+                        retries = 0
+                        audioRetryEnd = null
+                        replaying = true
+                        onSpeechBackup()
+                        continue
+                    }
+                    if (!allowRetry()) throw failure
                     val audioRejected = meetingWasReady && end > start && diagnostic != null &&
                         diagnostic.stage in setOf(FoundryStages.STREAM, FoundryStages.STOP) &&
                         diagnostic.code == "PROVIDER_ERROR" && diagnostic.providerType == "invalid_request_error" &&

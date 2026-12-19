@@ -36,7 +36,11 @@ import org.webrtc.SessionDescription
 import org.webrtc.audio.JavaAudioDeviceModule
 
 /** One user-started session. All methods run on Main. Detach local video before closing. */
-internal class LiveRtcPeer(context: Context, private val onMicLevel: (Float) -> Unit = {}) {
+internal class LiveRtcPeer(
+    context: Context,
+    private val onMicLevel: (Float) -> Unit = {},
+    private val onPcm: ((ByteArray) -> Unit)? = null,
+) {
     private val main = Handler(Looper.getMainLooper())
     private val messages = Channel<String>(128)
     val events: ReceiveChannel<String> get() = messages
@@ -45,6 +49,14 @@ internal class LiveRtcPeer(context: Context, private val onMicLevel: (Float) -> 
     private val terminated = CompletableDeferred<TranslationFailure>()
     private var closed = false
     private var inputMuted = false
+    // Independent handler so mute can immediately discard any queued audio without
+    // interfering with the data channel's final transcript and usage events.
+    private val pcmHandler = onPcm?.let { Handler(Looper.getMainLooper()) }
+    private val pcmTap = onPcm?.let { consume ->
+        AndroidRtcPcm { chunk ->
+            pcmHandler?.post { if (!closed && !inputMuted) consume(chunk) }
+        }
+    }
     private var root: EglBase? = null
     private var audioDevice: JavaAudioDeviceModule? = null
     private var ownedFactory: PeerConnectionFactory? = null
@@ -79,6 +91,7 @@ internal class LiveRtcPeer(context: Context, private val onMicLevel: (Float) -> 
         override fun onWebRtcAudioRecordSamplesReady(samples: JavaAudioDeviceModule.AudioSamples) {
             if (samples.audioFormat != AudioFormat.ENCODING_PCM_16BIT) return
             val pcm = samples.data
+            pcmTap?.accept(pcm, samples.sampleRate, samples.channelCount)
             for (i in 1 until pcm.size step 2) {
                 val sample = (pcm[i].toInt() shl 8) or (pcm[i - 1].toInt() and 0xff)
                 peak = maxOf(peak, abs(sample))
@@ -88,7 +101,6 @@ internal class LiveRtcPeer(context: Context, private val onMicLevel: (Float) -> 
             lastUpdate = now
             val level = sqrt(peak / 32768f)
             peak = 0
-            // Only the level crosses threads. PCM stays inside the capture callback.
             main.post { if (!closed && !inputMuted) onMicLevel(level) }
         }
     }
@@ -269,6 +281,8 @@ internal class LiveRtcPeer(context: Context, private val onMicLevel: (Float) -> 
 
     fun muteInput() {
         inputMuted = true
+        pcmTap?.close()
+        pcmHandler?.removeCallbacksAndMessages(null)
         runCatching { audioDevice?.setMicrophoneMute(true) }
         runCatching { input?.setEnabled(false) }
         runCatching { connection?.setAudioRecording(false) }

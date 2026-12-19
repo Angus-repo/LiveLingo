@@ -233,6 +233,8 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
     var translateVisibleText by remember(selectedVideo) { mutableStateOf(false) }
     val choice = selectedVideo?.takeIf { videoAvailable }
     val captions = audioSource == AudioSource.TEAMS_CAPTIONS
+    val backupAvailable = !captions && connection.canRecoverSpeech()
+    val autoTranscribe = state.preferences.autoTranscribe
     val realtimeAudio = !captions && state.preferences.connection().speechModel == SpeechModel.REALTIME_TRANSLATE
     val audioUnavailable = controller.audioSourceUnavailableReason()
     val needsConnection = !state.hasApiKey || state.preferences.connection().validationError() != null
@@ -302,6 +304,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         sharing?.readingText == true -> "正在辨識並翻譯畫面文字…"
         inputText.isNotBlank() -> "已收到原文，正在等候譯文…"
         state.audioInputStatus.silencedBySystem -> "系統已將收音靜音，請檢查其他通話或錄音程式。"
+        state.backupStatus != null -> state.backupStatus
         noSpeech -> "未收到原文或譯文，請確認麥克風音量或音源。" +
             if (sharing?.phase == SharePhase.SHARING) "要讀取畫面文字，請按「翻譯畫面」。" else ""
         sharing?.phase == SharePhase.SHARING -> "請說話，或按「翻譯畫面」讀取畫面文字。"
@@ -511,12 +514,27 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
         Surface(color = Color.White, shadowElevation = 3.dp) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!state.active) {
+                    if (backupAvailable && !needsConnection) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("有聲音但無字幕時，自動補轉錄", fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelLarge)
+                                Text("OpenAI GPT Live Transcribe 和文字翻譯另計費。" +
+                                    if (choice == null) "啟用時會切換語音服務。" else "啟用時仍保留即時影音連線。",
+                                    color = Color(0xFF657971), style = MaterialTheme.typography.labelSmall)
+                            }
+                            Switch(autoTranscribe, controller::setAutoTranscribe, enabled = !state.busy)
+                        }
+                    }
                     val media = if (choice != null) "麥克風與${choice.label}內容" else if (captions) "框內辨識出的文字" else "音訊"
                     val textCost = if (choice != null && connection.textDeployment.isNotBlank()) "畫面文字翻譯另計文字模型費用。" else ""
                     Text("$media${if (knowledge != null) "與所選背景知識" else ""}會傳至 ${state.preferences.provider.label}。$textCost",
                         style = MaterialTheme.typography.labelSmall, color = Color(0xFF657971))
                 }
                 if (state.current == null && choice == null) TextButton(onClick = { fullTranslation = true }) { Text("全螢幕譯文") }
+                if (state.active) state.backupStatus?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = Purple)
+                }
                 Button(onClick = onSessionAction, enabled = actionEnabled,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = if (state.active) Color(0xFF9A473E) else Mint)) {
@@ -540,7 +558,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                         sharing?.phase == SharePhase.SHARING && sharing.notice != null -> "影音傳送中 · ${sharing.notice}"
                         sharing?.phase == SharePhase.SHARING -> "${sharing.source?.label} · 影音傳送中"
                         sharing?.phase == SharePhase.PAUSED -> "影像已關閉 · 麥克風收音中"
-                        else -> state.recoveryStatus.takeIf { state.active }
+                        else -> (state.backupStatus ?: state.recoveryStatus).takeIf { state.active }
                     }, sessionAction = {
                         if (sharing?.phase == SharePhase.SHARING && video != null) {
                             TextButton(onClick = video::pauseSharing) { Text("停止分享") }

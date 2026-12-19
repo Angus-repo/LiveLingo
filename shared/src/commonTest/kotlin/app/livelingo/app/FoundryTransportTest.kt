@@ -54,6 +54,68 @@ private class Harness(scope: CoroutineScope, val socket: FakeFoundrySocket = Fak
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FoundryTransportTest {
+    private val live12 = FoundryConnection("https://api.openai.com", GPT_LIVE_12_ID, ModelProvider.OPENAI,
+        textDeployment = "gpt-6-luna")
+
+    private suspend fun TestScope.runMissingSpeechCase(
+        seconds: Int, signal: Boolean = true, reply: String? = null, enabled: Boolean = true,
+        connection: FoundryConnection = live12,
+    ): TranslationFailure? {
+        val audio = Channel<ByteArray>(Channel.UNLIMITED)
+        val pcm = ByteArray(48_000)
+        if (signal) for (i in pcm.indices step 2) {
+            val sample = if (i % 4 == 0) 1200 else -1200
+            pcm[i] = sample.toByte()
+            pcm[i + 1] = (sample shr 8).toByte()
+        }
+        repeat(seconds) { audio.trySend(pcm) }
+        audio.close()
+        val socket = FakeFoundrySocket()
+        val transport = KtorFoundryTransport(FoundrySocketFactory { _, _ -> socket }, sendClock = testScheduler.timeSource)
+        socket.incoming.trySend(STARTED)
+        val call = async {
+            try {
+                transport.run(connection, "key", SessionSettings(provider = ModelProvider.OPENAI,
+                    autoTranscribe = enabled), audio, {}, {})
+                null
+            } catch (failure: TranslationFailure) { failure }
+        }
+        socket.sent.receive() // session.start
+        socket.sent.receive() // first second of PCM
+        if (reply != null) socket.incoming.send(reply)
+        val server = launch {
+            for (message in socket.sent) if (message == FOUNDRY_CLOSE_PAYLOAD) {
+                socket.incoming.send(CLOSED)
+                break
+            }
+        }
+        return try { call.await() } finally { server.cancelAndJoin() }
+    }
+
+    @Test fun activePcmWithoutAnyTranscriptIsDetectedInStreamAndAfterShortDrain() = runTest {
+        for ((length, expectedStage) in listOf(7 to FoundryStages.STREAM, 1 to FoundryStages.STOP)) {
+            val failure = assertNotNull(runMissingSpeechCase(length))
+            assertEquals("NO_TRANSCRIPT", failure.diagnostic?.code)
+            assertEquals(expectedStage, failure.diagnostic?.stage)
+        }
+        val whitespace = """{"type":"session.input_transcript.delta","delta":" ","start_ms":0,"end_ms":100}"""
+        assertEquals("NO_TRANSCRIPT", runMissingSpeechCase(7, reply = whitespace)?.diagnostic?.code)
+    }
+
+    @Test fun noBackupForSilenceDisabledUnsupportedFilteredOrEitherTranscript() = runTest {
+        assertNull(runMissingSpeechCase(7, signal = false))
+        assertNull(runMissingSpeechCase(7, enabled = false))
+        assertNull(runMissingSpeechCase(7, connection = live12.copy(deployment = "gpt-live-1.1")))
+        assertNull(runMissingSpeechCase(7, connection = live12.copy(textDeployment = "")))
+        assertNull(runMissingSpeechCase(7, connection = live12.copy(
+            endpoint = "https://test.openai.azure.com", provider = ModelProvider.FOUNDRY)))
+        assertNull(runMissingSpeechCase(7, reply = """{"type":"error","error":{"code":"content_filter"}}"""))
+        for (track in listOf("input", "output")) {
+            val reply = """{"type":"session.${track}_transcript.delta","delta":"字幕","start_ms":0,"end_ms":100}"""
+            assertNull(runMissingSpeechCase(7, reply = reply))
+        }
+    }
+
     @Test fun firstAudioCanReachTheSocketWhileInitialUsageIsBeingSaved() = runTest {
         val socket = FakeFoundrySocket()
         val transport = KtorFoundryTransport(FoundrySocketFactory { _, _ -> socket })

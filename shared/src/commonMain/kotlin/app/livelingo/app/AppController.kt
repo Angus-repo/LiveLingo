@@ -41,6 +41,7 @@ data class AppState(
     val pendingAudioIds: Set<String> = emptySet(),
     val replayingSavedAudio: Boolean = false,
     val videoSession: Boolean = false,
+    val backupStatus: String? = null,
 ) {
     val active: Boolean get() = phase in setOf(ConnectionPhase.CONNECTING, ConnectionPhase.LISTENING, ConnectionPhase.RECONNECTING, ConnectionPhase.STOPPING)
     val busy: Boolean get() = active || connectionTesting
@@ -332,6 +333,10 @@ class AppController(
 
     fun setSpeaker(label: String) { mutable.value = mutable.value.copy(speaker = label.trim().take(80).ifEmpty { "未標記" }) }
 
+    fun setAutoTranscribe(enabled: Boolean) {
+        if (!mutable.value.busy) changePreferences(mutable.value.preferences.copy(autoTranscribe = enabled))
+    }
+
     fun start() = startSession(null)
     internal fun startVideo(request: LiveVideoRequest) = startSession(request)
 
@@ -357,6 +362,7 @@ class AppController(
             snapshot.preferences.provider,
             snapshot.preferences.audioSource,
             connection.speechModel,
+            autoTranscribe = snapshot.preferences.autoTranscribe && !captions && connection.canRecoverSpeech(),
         )
         settings.validationError()?.let { inform(it); return }
         if ((captions || connection.speechModel.transcribes) && connection.textDeployment.isBlank()) {
@@ -365,7 +371,9 @@ class AppController(
         val now = services.currentTimeMillis()
         val id = services.uniqueId()
         val title = (videoRequest?.let { "${it.source.label} · " } ?: "") + "${settings.sourceLanguage.label} → ${settings.targetLanguage.label}"
-        val rates = snapshot.preferences.costRateOverrides[connection.costRateKey()] ?: connection.defaultCostRates()
+        val initialRates = snapshot.preferences.costRateOverrides[connection.costRateKey()] ?: connection.defaultCostRates()
+        val rates = if (settings.autoTranscribe && initialRates.sourcePerMinute == null)
+            initialRates.copy(sourcePerMinute = connection.asTranscriber().defaultCostRates().voicePerMinute) else initialRates
         val record = TranscriptRecord(id, title, now, settings, usage = MeetingUsage(id, title, now,
             connection.provider, if (captions) "Teams 字幕" else connection.deployment, connection.textDeployment, rates),
             captionConnection = connection.takeIf { captions })
@@ -427,7 +435,7 @@ class AppController(
         val config = "app=$APP_VERSION meeting_ms=${record.createdAtMs} mode=$mode provider=${connection.provider} " +
             "speech=${connection.speechModel} text=${connection.textModelKind} input=${settings.audioSource} " +
             "source=${settings.sourceLanguage} target=${settings.targetLanguage}"
-        diagnostics.event("session_begin", config)
+        diagnostics.event("session_begin", "$config auto_transcribe=${settings.autoTranscribe} live12=${connection.deployment == GPT_LIVE_12_ID}")
         // This queue absorbs disk scheduling only; network outages use the persistent journal.
         val queue = Channel<ByteArray>(Channel.UNLIMITED)
         if (replayOnly) queue.close()
@@ -440,7 +448,7 @@ class AppController(
             captionHint = null,
             paragraphStatus = if (captions) null else if (paragraphModel.isBlank()) "基本分段；AI 語意分段可至設定指定文字模型。" else "AI 語意分段：等待可分段內容",
             audioInputStatus = AudioInputStatus(), streamNotice = null, sessionIssue = null, recoveryStatus = null,
-            replayingSavedAudio = replayOnly, videoSession = videoRequest != null, pendingInWindow = 0, translationDrafts = emptyMap())
+            backupStatus = null, replayingSavedAudio = replayOnly, videoSession = videoRequest != null, pendingInWindow = 0, translationDrafts = emptyMap())
         sessionJob = scope.launch {
             var listeningStarted = false
             val videoStats = VideoCaptionStats()
@@ -476,8 +484,12 @@ class AppController(
                 if (videoRequest != null) {
                     // WebRTC owns both media tracks. Never run AudioRecord or the replay journal in parallel.
                     stage = "webrtc_connect"
-                    checkNotNull(video).runCaptioned(videoRequest, connection, sessionApiKey, settings, VideoCallbacks(
+                    val callbacks = VideoCallbacks(
                         stats = videoStats,
+                        backupStatus = { status ->
+                            if (status != null) trace("video_speech_backup", "has_input=${videoStats.nativeInput > 0}")
+                            mutable.value = mutable.value.copy(backupStatus = status)
+                        },
                         level = { level -> updateMeter(AudioInputStatus(level = level, signalPresent = level > 0.0221f)) },
                         ready = {
                             ensureActive()
@@ -510,7 +522,12 @@ class AppController(
                             mutable.value.current?.let { replaceRecord(it.copy(contentFilterCount = it.contentFilterCount + 1)) }
                             mutable.value = mutable.value.copy(streamNotice = message, transcriptSaved = false)
                         },
-                    )) { HttpTextTranslator(services.createHttpClient()) }
+                    )
+                    withVideoSpeechBackup(transport, connection, sessionApiKey, settings, callbacks) { guarded ->
+                        checkNotNull(video).runCaptioned(videoRequest, connection, sessionApiKey, settings, guarded) {
+                            HttpTextTranslator(services.createHttpClient())
+                        }
+                    }
                     return@launch
                 }
                 // Android must create its microphone foreground service while Activity is visible,
@@ -579,6 +596,10 @@ class AppController(
                     onDeferred = { range ->
                         trace("audio_deferred", "from_ms=${range.startBytes / 48} to_ms=${range.endBytes / 48}")
                         mutable.value = mutable.value.copy(recoveryStatus = "服務再次拒絕這段錄音，已保留供稍後補回。")
+                    },
+                    onSpeechBackup = {
+                        trace("speech_backup")
+                        mutable.value = mutable.value.copy(backupStatus = "未收到字幕，已切換至 GPT Live Transcribe 補轉錄。")
                     },
                     onVoicePreview = ::showVoiceDraft,
                     onAttempt = { index, _ ->
@@ -769,7 +790,7 @@ class AppController(
                     audioInputStatus = AudioInputStatus(),
                     pendingAudioIds = mutable.value.history.filter { runCatching { hasPendingAudio(it.id) }.getOrDefault(true) }.map { it.id }.toSet(),
                     recoveryStatus = null, captionHint = null, pendingInWindow = 0,
-                    replayingSavedAudio = false, videoSession = false,
+                    replayingSavedAudio = false, videoSession = false, backupStatus = null,
                 )
                 val endState = mutable.value
                 val fragments = endState.current?.fragments.orEmpty()

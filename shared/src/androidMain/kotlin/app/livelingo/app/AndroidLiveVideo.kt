@@ -57,7 +57,7 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         try {
             val consent = mic.prepareVideo(request.source)
             ensureActive()
-            val peer = LiveRtcPeer(context, callbacks.level)
+            val peer = LiveRtcPeer(context, callbacks.level, callbacks.pcm)
             session.peer = peer
             val offer = withTimeout(18_000) { peer.offer() }
             val client = createAndroidFoundryHttpClient()

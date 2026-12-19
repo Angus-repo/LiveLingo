@@ -29,6 +29,7 @@ data class AppPreferences(
     val aiParagraphs: Boolean = true,
     val costRateOverrides: Map<String, CostRates> = emptyMap(),
     val audioSource: AudioSource = AudioSource.MICROPHONE,
+    val autoTranscribe: Boolean = true,
 )
 
 fun AppPreferences.connection(): FoundryConnection = if (provider == ModelProvider.OPENAI)

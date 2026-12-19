@@ -179,6 +179,13 @@ class KtorFoundryTransport internal constructor(
         var lastUsageSeconds = 0.0
         var lastCheckpoint = 0.0
         var sentAudioBytes = 0L
+        // Do not count time spent waiting for the microphone or for a network write.
+        // Either channel confirms transcription. Moderation permanently disarms replay.
+        val speech = if (!minimalProbe && settings.autoTranscribe && connection.canRecoverSpeech())
+            MissingSpeechDetector() else null
+        val detectionFinished = CompletableDeferred<Unit>()
+        fun missingTranscript(stage: String) = TranslationFailure(
+            "已送出音訊，尚未收到原文或譯文。", FoundryDiagnostic(stage, "NO_TRANSCRIPT"))
         var backendCount = 0
         val backendIds = mutableSetOf<String>()
         suspend fun checkpoint() {
@@ -267,6 +274,8 @@ class KtorFoundryTransport internal constructor(
                     // gradually absorb handshake time while keeping live microphone latency low.
                     nextAppend = sendClock.markNow() + (bytes.size * 95_000L / 4_800).microseconds
                     sentAudioBytes += bytes.size
+                    if (!detectionFinished.isCompleted && speech?.feed(bytes) == true && detectionFinished.complete(Unit))
+                        throw missingTranscript(FoundryStages.STREAM)
                     val elapsed = usageClock!!.elapsedNow().inWholeMilliseconds / 1000.0
                     if (elapsed - lastCheckpoint >= 5.0) { lastCheckpoint = elapsed; checkpoint() }
                 }
@@ -293,6 +302,9 @@ class KtorFoundryTransport internal constructor(
                     ?: throw if (pendingFilter != null) disconnectedAfterFilter()
                     else TranslationFailure("Foundry 連線已中斷；已收到的字幕已保留，最後一句可能不完整。", FoundryDiagnostic(stage, "CONNECTION_CLOSED"))
                 val (event, root) = decode(payload)
+                if (event == FoundryEvent.ContentFiltered ||
+                    (event is FoundryEvent.Closed && event.reason == "content") ||
+                    (event is FoundryEvent.Transcript && event.delta.text.isNotBlank())) detectionFinished.complete(Unit)
                 liveUsage(root)?.let { usage ->
                     lastUsageSeconds = maxOf(lastUsageSeconds, usage.seconds)
                     finalUsage = usage.final
@@ -327,6 +339,8 @@ class KtorFoundryTransport internal constructor(
                             throw TranslationFailure(foundryCloseError(event.reason, stopRequested.isCompleted)!!, diagnostic)
                         }
                         foundryCloseError(event.reason, stopRequested.isCompleted)?.let { throw TranslationFailure(it, FoundryDiagnostic(stage, if (event.reason == "expired") "SESSION_EXPIRED" else "SESSION_CLOSED", sessionCloseReason = safeSessionCloseReason(event.reason))) }
+                        if (speech?.substantial == true && detectionFinished.complete(Unit))
+                            throw missingTranscript(FoundryStages.STOP)
                         break
                     }
                     is FoundryEvent.Ready -> throw TranslationFailure("Foundry 重複啟動工作階段，已停止收音。")

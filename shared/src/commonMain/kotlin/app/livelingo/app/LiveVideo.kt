@@ -29,6 +29,8 @@ internal data class VideoCallbacks(
     val stopping: () -> Unit = {},
     val stats: VideoCaptionStats = VideoCaptionStats(),
     val level: (Float) -> Unit = {},
+    val pcm: ((ByteArray) -> Unit)? = null,
+    val backupStatus: (String?) -> Unit = {},
     val translateView: (suspend (String) -> String)? = null,
     val viewCaption: suspend (TranscriptDelta) -> Unit = transcript,
 )

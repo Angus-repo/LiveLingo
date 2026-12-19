@@ -2,6 +2,7 @@ package app.livelingo.app
 
 import app.livelingo.core.*
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlin.test.*
@@ -14,9 +15,10 @@ class VideoSpeechBackupTest {
     private val raw = TranscriptDelta(TranscriptChannel.INPUT, "Hello.", 0, 800)
     private val translated = TranscriptDelta(TranscriptChannel.OUTPUT, "你好。", 1000, 1800)
 
-    private inner class Secondary : TranslationTransport {
+    private inner class Secondary(private val filter: Boolean = false) : TranslationTransport {
         var starts = 0
         var chunks = 0
+        var firstChunk: ByteArray? = null
         var usage: suspend (UsageSample) -> Unit = {}
         override fun setUsageListener(listener: suspend (UsageSample) -> Unit) { usage = listener }
         override suspend fun run(connection: FoundryConnection, apiKey: String, settings: SessionSettings,
@@ -30,6 +32,11 @@ class VideoSpeechBackupTest {
             for (chunk in audio) {
                 chunks++
                 if (chunks == 1) {
+                    firstChunk = chunk
+                    if (filter) {
+                        onNotice(TranslationNotice("filtered", FoundryDiagnostic("stream", "CONTENT_FILTER")))
+                        return
+                    }
                     onTranscript(raw)
                     onTranscript(translated)
                 }
@@ -37,6 +44,111 @@ class VideoSpeechBackupTest {
             usage(UsageSample("voice", UsageKind.VOICE, seconds = chunks * 0.1))
         }
         override fun close() = Unit
+    }
+
+    @Test fun manualOnlyNeverReplaysEarlierAudioAndKeepsTheOriginalTimeline() = runTest {
+        val off = settings.copy(autoTranscribe = false)
+        val request = MutableStateFlow(false)
+        val transport = Secondary()
+        val captions = mutableListOf<TranscriptDelta>()
+        val cb = VideoCallbacks({}, { captions += it }, {}, {}, manualBackup = request)
+        val fresh = ByteArray(4_800)
+        withVideoSpeechBackup(transport, connection, "test", off, cb) { live ->
+            repeat(385) { live.pcm!!.invoke(voice) }
+            testScheduler.runCurrent()
+            assertEquals(0, transport.starts)
+            assertEquals("manual", cb.stats.backupState)
+            assertFalse(cb.stats.backupRequested)
+            request.value = true
+            live.pcm!!.invoke(fresh)
+            testScheduler.runCurrent()
+            repeat(5) { live.pcm!!.invoke(voice) }
+        }
+        assertSame(fresh, transport.firstChunk)
+        assertEquals(6, transport.chunks)
+        assertEquals(1, transport.starts)
+        assertEquals(listOf(38_500L, 39_500L), captions.map { it.startMs })
+        assertEquals(391, cb.stats.backupChunks)
+        assertTrue(cb.stats.backupRequested)
+        assertEquals("text", cb.stats.backupState)
+        assertFalse(off.autoTranscribe)
+    }
+
+    @Test fun manualOnlyNeverLaunchesAtStopOrForAnUnsupportedConnection() = runTest {
+        val off = settings.copy(autoTranscribe = false)
+        for (target in listOf(connection, connection.copy(textDeployment = ""),
+                connection.copy(provider = ModelProvider.FOUNDRY, endpoint = "https://demo.openai.azure.com"))) {
+            val transport = Secondary()
+            val cb = VideoCallbacks({}, {}, {}, {}, manualBackup = MutableStateFlow(target != connection))
+            withVideoSpeechBackup(transport, target, "test", off, cb) { live ->
+                if (target == connection) repeat(385) { live.pcm!!.invoke(voice) }
+                else assertNull(live.pcm)
+            }
+            assertFalse(cb.stats.backupRequested)
+            assertEquals(0, transport.starts)
+        }
+    }
+
+    @Test fun manualWithAutoEnabledUsesBoundedPreRollEvenForQuietAudioAndStartsOnlyOnceAtThreshold() = runTest {
+        for (quiet in listOf(true, false)) {
+            val request = MutableStateFlow(false)
+            val transport = Secondary()
+            val captions = mutableListOf<TranscriptDelta>()
+            val cb = VideoCallbacks({}, { captions += it }, {}, {}, manualBackup = request)
+            val pcm = if (quiet) ByteArray(4_800) else voice
+            withVideoSpeechBackup(transport, connection, "test", settings, cb) { live ->
+                repeat(if (quiet) 99 else 59) { live.pcm!!.invoke(pcm) }
+                request.value = true
+                live.pcm!!.invoke(pcm)
+                testScheduler.runCurrent()
+                live.transcript(translated)
+                live.viewCaption(translated.copy(text = "出口"))
+            }
+            assertEquals(1, transport.starts)
+            assertEquals(if (quiet) 80 else 60, transport.chunks)
+            assertEquals(if (quiet) 2_000L else 0L, captions.first().startMs)
+            assertEquals(listOf("Hello.", "你好。", "出口"), captions.map { it.text })
+            assertEquals(!quiet, cb.stats.backupEnergetic)
+            assertTrue(cb.stats.backupRequested)
+        }
+    }
+
+    @Test fun nativeCaptionFilterOrRevocationWinsWhileManualStartIsQueued() = runTest {
+        for (scenario in listOf("input", "queued", "filter", "revoked")) {
+            val request = MutableStateFlow(true)
+            val transport = Secondary()
+            val cb = VideoCallbacks({}, {}, {}, {}, manualBackup = request)
+            withVideoSpeechBackup(transport, connection, "test", settings, cb) { live ->
+                live.pcm!!.invoke(voice)
+                when (scenario) {
+                    "input" -> live.transcript(raw)
+                    "queued" -> cb.stats.nativeOutput++
+                    "filter" -> live.notice("filtered")
+                    "revoked" -> live.stopping()
+                }
+                testScheduler.runCurrent()
+                if (scenario == "queued") live.transcript(translated)
+                repeat(70) { live.pcm!!.invoke(voice) }
+            }
+            assertEquals(0, transport.starts, scenario)
+            if (scenario == "filter") assertEquals("blocked", cb.stats.backupState)
+            if (scenario == "queued" || scenario == "input") assertEquals("native", cb.stats.backupState)
+        }
+    }
+
+    @Test fun filteredBackupDoesNotRestartOnContinuedManualRequest() = runTest {
+        val transport = Secondary(filter = true)
+        val notices = mutableListOf<String>()
+        val cb = VideoCallbacks({}, { fail("Unexpected subtitle") }, {}, { notices += it },
+            manualBackup = MutableStateFlow(true))
+        withVideoSpeechBackup(transport, connection, "test", settings, cb) { live ->
+            live.pcm!!.invoke(voice)
+            testScheduler.runCurrent()
+            repeat(100) { live.pcm!!.invoke(voice) }
+        }
+        assertEquals(1, transport.starts)
+        assertEquals(listOf("filtered"), notices)
+        assertEquals("blocked", cb.stats.backupState)
     }
 
     @Test fun thresholdRequiresSustainedChangingSamplesNotJustMicTicks() {

@@ -57,7 +57,15 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         try {
             val consent = mic.prepareVideo(request.source)
             ensureActive()
-            val peer = LiveRtcPeer(context, callbacks.level, callbacks.pcm)
+            val consentForPcm = callbacks.manualBackup?.takeUnless { settings.autoTranscribe }
+            val tap = callbacks.pcm?.let { consume ->
+                { chunk: ByteArray ->
+                    if (consentForPcm != null && callbacks.stats.backupChunks == 0)
+                        callbacks.stats.manualOffsetMs = (session.clock.elapsedMs() - chunk.size / 48L).coerceAtLeast(0L)
+                    consume(chunk)
+                }
+            }
+            val peer = LiveRtcPeer(context, callbacks.level, tap, consentForPcm) { it.publishTo(callbacks.stats) }
             session.peer = peer
             val offer = withTimeout(18_000) { peer.offer() }
             val client = createAndroidFoundryHttpClient()

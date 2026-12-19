@@ -5,6 +5,7 @@ package app.livelingo.app
 import app.livelingo.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.*
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -16,6 +17,151 @@ class AudioRecoveryTest {
     private val live12 = FoundryConnection("https://api.openai.com", GPT_LIVE_12_ID, ModelProvider.OPENAI,
         textDeployment = "gpt-6-luna")
     private val automatic = SessionSettings(provider = ModelProvider.OPENAI, autoTranscribe = true)
+
+    @Test fun interruptedManualDrainAllowsANewTapWithoutRepeatingTheFirstOne() = runTest {
+        val journal = AudioJournal(RecoveryStorage(), "retry", live12, StandardTestDispatcher(testScheduler))
+        val capture = Channel<ByteArray>(Channel.UNLIMITED)
+        capture.send(byteArrayOf(1, 0))
+        val request = MutableStateFlow(false)
+        var attempts = 0
+        var interruptions = 0
+        var switches = 0
+        val transport = ScriptTransport { audio, ready, transcript, _ ->
+            ready()
+            attempts++
+            if (attempts <= 2) {
+                assertFalse(request.value)
+                assertEquals(1, audio.receive().first().toInt())
+                request.value = true
+                for (extra in audio) fail("Unexpected frame during drain")
+                if (attempts == 1)
+                    throw TranslationFailure("disconnected", FoundryDiagnostic(FoundryStages.STOP, "CONNECTION_CLOSED"))
+                capture.close()
+            } else {
+                assertEquals(1, audio.receive().first().toInt())
+                for (extra in audio) fail("Unexpected additional audio")
+                transcript(TranscriptDelta(TranscriptChannel.INPUT, "recovered", 0, 100))
+            }
+        }
+        withTimeout(2_000) {
+            RecoveringTranslationSession(journal, transport, retryDelayMillis = 1).run("key",
+                automatic.copy(autoTranscribe = false), capture, {}, { _, _, _, _, _ -> }, {},
+                { _, _ -> assertFalse(request.value) }, {}, { true }, { "id" }, { capture.close() },
+                onSpeechBackup = { switches++ }, manualBackup = request, onManualInterrupted = { interruptions++ })
+        }
+        assertEquals(1, interruptions)
+        assertEquals(1, switches)
+        assertEquals(3, attempts)
+        assertEquals(0L, journal.state.pendingChunks)
+    }
+
+    @Test fun manualBackupDrainsWhileCaptureIsIdleAndOnlyReplaysUnconfirmedAudio() = runTest {
+        val journal = AudioJournal(RecoveryStorage(), "manual", live12, StandardTestDispatcher(testScheduler))
+        val request = MutableStateFlow(false)
+        val capture = Channel<ByteArray>(Channel.UNLIMITED)
+        fun frame(index: Int) = ByteArray(4800) { index.toByte() }
+        for (i in 1..3) capture.send(frame(i))
+        val received = mutableListOf<List<Int>>()
+        val usage = mutableListOf<UsageKind>()
+        var switches = 0
+        var offset = -1L
+        val transport = ScriptTransport { audio, ready, transcript, _ ->
+            ready()
+            val frames = mutableListOf<Int>()
+            received.add(frames)
+            for (chunk in audio) {
+                frames += chunk[0].toInt()
+                if (received.size == 2) request.value = true
+            }
+            when (received.size) {
+                1 -> assertEquals(listOf(1, 2), frames) // Quiet first window was already confirmed.
+                2 -> {
+                    assertEquals(0, switches) // Wait for the full native drain before switching.
+                    capture.send(frame(4))
+                    capture.close()
+                }
+                3 -> transcript(TranscriptDelta(TranscriptChannel.OUTPUT, "補回", 0, 100))
+                else -> fail("Unexpected extra switch")
+            }
+        }
+        withTimeout(2_000) {
+            RecoveringTranslationSession(journal, transport, windowBytes = 9600).run("key",
+                automatic.copy(autoTranscribe = false), capture, {},
+                { _, _, events, checkpoint, _ ->
+                    if (checkpoint != null && events.isNotEmpty()) offset = events.single().startMs
+                }, {}, { _, _ -> fail("Unexpected retry") }, { usage += it.kind }, { false },
+                { "attempt-${received.size}" }, { capture.close() },
+                onSpeechBackup = { switches++ }, manualBackup = request)
+        }
+        assertEquals(1, switches)
+        assertEquals(listOf(listOf(1, 2), listOf(3), listOf(3, 4)), received)
+        assertEquals(listOf(UsageKind.VOICE, UsageKind.VOICE, UsageKind.SOURCE), usage)
+        assertEquals(200L, offset)
+        assertEquals(0L, journal.state.pendingChunks)
+        assertEquals(live12, journal.state.connection)
+    }
+
+    @Test fun finalCaptionOrFilterCancelsManualSwitchWithoutAffectingSubsequentAudio() = runTest {
+        for (filtered in listOf(false, true)) {
+            val journal = AudioJournal(RecoveryStorage(), "race", live12, StandardTestDispatcher(testScheduler))
+            val capture = Channel<ByteArray>(Channel.UNLIMITED)
+            capture.send(byteArrayOf(1, 0))
+            val request = MutableStateFlow(false)
+            val received = mutableListOf<List<Int>>()
+            val transport = ScriptTransport { audio, ready, transcript, notice ->
+                ready()
+                val frames = mutableListOf<Int>()
+                received.add(frames)
+                for (chunk in audio) {
+                    frames += chunk.first().toInt()
+                    request.value = true
+                }
+                if (received.size == 1) {
+                    if (filtered) notice(TranslationNotice("filtered", FoundryDiagnostic(FoundryStages.STOP, "CONTENT_FILTER")))
+                    else transcript(TranscriptDelta(TranscriptChannel.INPUT, "late text", 1, 100))
+                    capture.send(byteArrayOf(2, 0))
+                    capture.send(byteArrayOf(3, 0))
+                    capture.close()
+                }
+            }
+            withTimeout(2_000) {
+                RecoveringTranslationSession(journal, transport).run("key", automatic.copy(autoTranscribe = false),
+                    capture, {}, { _, _, _, _, _ -> }, {}, { _, _ -> fail() }, {}, { true }, { "id" }, { capture.close() },
+                    onSpeechBackup = { fail("Late native event must disarm manual recovery") }, manualBackup = request)
+            }
+            assertEquals(listOf(listOf(1), listOf(2, 3)), received)
+            assertEquals(filtered, journal.state.blocked)
+        }
+    }
+
+    @Test fun normalStopWithoutConsentAndIneligibleSessionsNeverUseManualBackup() = runTest {
+        for (scenario in listOf("off", "foundry", "old", "missing-text", "recovery")) {
+            val target = when (scenario) {
+                "foundry" -> live12.copy(endpoint = connection.endpoint, provider = ModelProvider.FOUNDRY)
+                "old" -> live12.copy(deployment = "gpt-live-1.1")
+                "missing-text" -> live12.copy(textDeployment = "")
+                else -> live12
+            }
+            val journal = AudioJournal(RecoveryStorage(), "manual", target, StandardTestDispatcher(testScheduler))
+            val capture = Channel<ByteArray>(Channel.UNLIMITED)
+            capture.send(byteArrayOf(1, 0))
+            capture.send(byteArrayOf(2, 0))
+            capture.close()
+            var calls = 0
+            val transport = ScriptTransport { audio, ready, _, _ ->
+                calls++
+                ready()
+                for (ignored in audio) Unit
+            }
+            RecoveringTranslationSession(journal, transport).run("key",
+                SessionSettings(provider = target.provider, autoTranscribe = false), capture, {},
+                { _, _, _, _, _ -> }, {}, { _, _ -> fail() }, {}, { false }, { "id" }, {},
+                recoverDeferred = scenario == "recovery", onSpeechBackup = { fail(scenario) },
+                manualBackup = MutableStateFlow(scenario != "off"))
+            assertEquals(1, calls, scenario)
+            assertEquals(0L, journal.state.pendingChunks)
+        }
+    }
 
     @Test fun speechBackupReplaysOnlyMissingAudioAfterStopAndKeepsTheNewModelForFollowingWindows() = runTest {
         val journal = AudioJournal(RecoveryStorage(), "no-text", live12, StandardTestDispatcher(testScheduler))

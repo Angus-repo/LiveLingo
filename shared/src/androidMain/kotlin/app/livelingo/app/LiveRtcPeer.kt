@@ -228,13 +228,23 @@ internal class LiveRtcPeer(context: Context) {
         return channel.send(DataChannel.Buffer(ByteBuffer.wrap(event.encodeToByteArray()), false))
     }
 
+    // The local preview alone does not prove that the hardware encoder is producing RTP.
+    fun checkVideoOutput(onNoPackets: () -> Unit) {
+        if (closed || terminated.isCompleted) return
+        connection?.getStats(videoSender) { report ->
+            val sent = report.statsMap.values.filter { it.type == "outbound-rtp" }
+                .mapNotNull { (it.members["bytesSent"] as? Number)?.toLong() }
+            if (sent.isNotEmpty() && sent.all { it == 0L }) main.post { if (!closed) onNoPackets() }
+        }
+    }
+
     fun muteInput() {
         runCatching { audioDevice?.setMicrophoneMute(true) }
         runCatching { input?.setEnabled(false) }
         runCatching { connection?.setAudioRecording(false) }
     }
 
-    fun close() {
+    fun closeTransport() {
         if (closed) return
         closed = true
         main.removeCallbacks(disconnect)
@@ -256,6 +266,10 @@ internal class LiveRtcPeer(context: Context) {
         microphone = null
         runCatching { audioDevice?.release() }
         audioDevice = null
+    }
+
+    fun close() {
+        closeTransport()
         runCatching { ownedFactory?.dispose() }
         ownedFactory = null
         runCatching { root?.release() }

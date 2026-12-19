@@ -49,9 +49,9 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
     override fun stop() { call?.stop() }
 
     override suspend fun run(request: LiveVideoRequest, connection: FoundryConnection, key: String,
-                             settings: SessionSettings, callbacks: VideoCallbacks) = coroutineScope {
+                             settings: SessionSettings, callbacks: VideoCallbacks): Unit = coroutineScope {
         check(call == null && connection.supportsVideo() && settings.audioSource == AudioSource.MICROPHONE)
-        val session = Call(request, this)
+        val session = Call(request, this, callbacks.stopping)
         call = session
         state.value = LiveVideoStatus(SharePhase.CONNECTING, request.source)
         try {
@@ -67,6 +67,7 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
             peer.accept(answer)
             receiveLiveVideo(peer.events, session.stopped, session.clock, callbacks,
                 startSharing = { session.begin(consent) }, sendClose = { peer.send(FOUNDRY_CLOSE_PAYLOAD) })
+            session.interruption?.let { throw AudioCaptureFailure(it) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: TranslationFailure) {
@@ -89,13 +90,15 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         }
     }
 
-    private inner class Call(val request: LiveVideoRequest, val scope: CoroutineScope) {
+    private inner class Call(val request: LiveVideoRequest, val scope: CoroutineScope, val stopping: () -> Unit) {
+        var interruption: String? = null
         var peer: LiveRtcPeer? = null
         val stopped = CompletableDeferred<Unit>()
         val clock = VideoClock { SystemClock.elapsedRealtime() }
         private var capture: AndroidVideoCapture? = null
         private var retiring: AndroidVideoCapture? = null
         private var pending: Job? = null
+        private var outputCheck: Job? = null
         private val camera get() = request.source == LiveVideoSource.CAMERA
 
         private fun instruction(text: String): Boolean =
@@ -114,7 +117,7 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
                 onEnded = { message ->
                     if (capture === next) {
                         if (camera) pause("$message 麥克風仍在翻譯。")
-                        else stop() // Android's external Stop action must also turn off the microphone.
+                        else interruptScreen(message)
                     }
                 },
                 onFacing = { front ->
@@ -123,6 +126,12 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
                 onFirstFrame = {
                     if (capture === next && state.value.phase == SharePhase.STARTING) {
                         clock.show()
+                        outputCheck = scope.launch {
+                            delay(8_000)
+                            if (capture === next) rtc.checkVideoOutput {
+                                if (capture === next) pause("尚未送出影像，請重新分享或確認裝置編碼支援。麥克風仍在翻譯。")
+                            }
+                        }
                         val synced = instruction(liveViewInstruction(request.translateVisibleText))
                         state.value = state.value.copy(phase = SharePhase.SHARING,
                             notice = if (synced) null else "影像指令傳送失敗，請確認連線。")
@@ -133,8 +142,17 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
                 next.start(request.source, consent, state.value.front)
                 if (camera && capture === next) preview.value = next
             } catch (failure: Exception) {
-                pause((failure as? AudioCaptureFailure)?.message.orEmpty().ifBlank { "無法開啟影像。" } + " 麥克風仍在翻譯。")
+                val message = (failure as? AudioCaptureFailure)?.message.orEmpty().ifBlank { "無法開啟影像。" }
+                if (camera) pause("$message 麥克風仍在翻譯。") else interruptScreen(message)
             }
+        }
+
+        // A revoked or unusable projection can leave the caller in another app. End the
+        // entire call so the microphone can never continue unnoticed after Android stops sharing.
+        private fun interruptScreen(message: String) {
+            interruption = "$message 已停止收音。"
+            stopping()
+            stop()
         }
 
         fun switch() {
@@ -163,7 +181,10 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
             state.value = state.value.copy(phase = SharePhase.STARTING, notice = null)
             pending = scope.launch {
                 try {
-                    retiring?.awaitClosed()
+                    if (withTimeoutOrNull(4_000) { retiring?.awaitClosed(); true } != true) {
+                        pause("上一個影像來源仍在關閉，請稍後再試。麥克風仍在翻譯。")
+                        return@launch
+                    }
                     retiring = null
                     val consent = if (camera) null else mic.renewScreenConsent()
                     ensureActive()
@@ -177,6 +198,7 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         }
 
         private fun detach() {
+            outputCheck?.cancel()
             preview.value = null
             clock.hide()
             val old = capture ?: return
@@ -196,13 +218,18 @@ internal class AndroidLiveVideo(private val context: Context, private val mic: A
         }
 
         suspend fun release() {
-            try {
-                pending?.cancelAndJoin()
-                retiring?.awaitClosed()
-            } finally {
-                peer?.close()
-                peer = null
-            }
+            val rtc = peer ?: return
+            peer = null
+            rtc.closeTransport()
+            pending?.cancelAndJoin()
+            val old = retiring
+            // Some camera drivers stall while closing an interrupted open. Bound the wait
+            // for the UI but keep native graphics resources alive until the camera lets go.
+            if (old != null && withTimeoutOrNull(3_000) { old.awaitClosed(); true } != true) {
+                CoroutineScope(Dispatchers.Main).launch {
+                    try { old.awaitClosed() } finally { rtc.close() }
+                }
+            } else rtc.close()
         }
     }
 }

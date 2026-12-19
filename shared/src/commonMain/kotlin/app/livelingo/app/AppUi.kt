@@ -99,8 +99,8 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                         sharing.phase in setOf(SharePhase.STARTING, SharePhase.SHARING)) {
                         Surface(color = Color(0xFFFFECE7), modifier = Modifier.fillMaxWidth()) {
                             Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                                val tag = if (sharing.phase == SharePhase.SHARING) "分享中" else "準備中"
-                                Text("● ${sharing.source.label}$tag", color = Color(0xFF923E2C),
+                                val tag = if (sharing.phase == SharePhase.SHARING) "傳送中" else "準備中"
+                                Text("● ${sharing.source.label} · $tag", color = Color(0xFF923E2C),
                                     style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
                                 TextButton(onClick = video::pauseSharing) { Text("停止分享") }
                             }
@@ -490,7 +490,7 @@ fun LiveLingoApp(services: PlatformServices, retainedController: AppController? 
                     Purple, displayText = outputText, size = translationSize, onSize = { translationSize = it },
                     onExpand = { fullTranslation = false }, fullScreen = true,
                     status = when {
-                        sharing?.phase == SharePhase.SHARING -> "${sharing.source?.label}分享中 · 麥克風收音中"
+                        sharing?.phase == SharePhase.SHARING -> "${sharing.source?.label} · 影音傳送中"
                         sharing?.phase == SharePhase.PAUSED -> "影像已關閉 · 麥克風收音中"
                         else -> state.recoveryStatus.takeIf { state.active }
                     }, sessionAction = {

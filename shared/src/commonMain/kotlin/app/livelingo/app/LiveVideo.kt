@@ -25,6 +25,7 @@ internal data class VideoCallbacks(
     val transcript: suspend (TranscriptDelta) -> Unit,
     val usage: suspend (UsageSample) -> Unit,
     val notice: (String) -> Unit,
+    val stopping: () -> Unit = {},
 )
 
 // Optional platform capability. Camera selection and projection grants never enter saved preferences.

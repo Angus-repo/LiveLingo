@@ -480,6 +480,7 @@ class AppController(
                                 delta.endMs, delta.text, label), rawDelta = true)
                         },
                         usage = { recordUsage(record.id, it) },
+                        stopping = { mutable.value = mutable.value.copy(phase = ConnectionPhase.STOPPING) },
                         notice = { message ->
                             mutable.value.current?.let { replaceRecord(it.copy(contentFilterCount = it.contentFilterCount + 1)) }
                             mutable.value = mutable.value.copy(streamNotice = message, transcriptSaved = false)
